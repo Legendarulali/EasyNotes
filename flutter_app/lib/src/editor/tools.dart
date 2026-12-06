@@ -48,6 +48,16 @@ class BrushSettings {
       BrushSettings(color: color ?? this.color, width: width ?? this.width, opacity: opacity ?? this.opacity);
 
   Brush toEngine() => Brush(color: color.toARGB32(), width: width, opacity: opacity);
+
+  @override
+  bool operator ==(Object other) =>
+      other is BrushSettings && other.color == color && other.width == width && other.opacity == opacity;
+
+  @override
+  int get hashCode => Object.hash(color, width, opacity);
+
+  @override
+  String toString() => 'BrushSettings(${color.toARGB32().toRadixString(16)}, $width, $opacity)';
 }
 
 /// Width slider range per tool (world units).

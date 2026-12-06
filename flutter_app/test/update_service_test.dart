@@ -54,8 +54,8 @@ void main() {
     final pubspec = File('pubspec.yaml').readAsStringSync();
     final version = RegExp(r'^version:\s*([\d.]+)\+(\d+)', multiLine: true).firstMatch(pubspec)!;
     expect(version.group(1), appVersion);
-    expect(version.group(1), '1.0.1');
-    expect(version.group(2), '2');
+    expect(version.group(1), '1.0.2');
+    expect(version.group(2), '3');
   });
 
   test('versions compare numerically', () {
@@ -216,7 +216,8 @@ void main() {
     });
 
     testWidgets('nothing is shown without a newer version', (tester) async {
-      answer = () => _release('v$appVersion');
+      // The version [service] runs as.
+      answer = () => _release('v1.0.1');
       final updates = await available(tester);
       await tester.pumpWidget(host(updates, windows: true));
       expect(find.byKey(const ValueKey('update-banner')), findsNothing);

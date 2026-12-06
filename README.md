@@ -12,7 +12,7 @@ easynotes/
 ├── rust_engine/                    Rust crate (cdylib/staticlib, built by cargokit)
 │   └── src/
 │       ├── geometry/               point.rs, stroke.rs, outline.rs (variable-width tessellation),
-│       │                           shape_detector.rs (instant line / ellipse / polygon / star snap), sticky_note.rs
+│       │                           shape_detector.rs (line / ellipse / polygon / star snap, draw-and-hold dwell), sticky_note.rs
 │       ├── spatial/                quadtree.rs, hit_test.rs, transform.rs (bbox scale/drag, page clamps)
 │       ├── document/               Engine (mod.rs): strokes, notes, selection, clipboard, revisions
 │       │   ├── history.rs          undo / redo (per-item before / after snapshots)
@@ -32,7 +32,8 @@ easynotes/
         │                           pinned_overlay.dart (pinned reference cards),
         │                           sync_widgets.dart (account button, backup status chip)
         └── src/
-            ├── editor/             EditorController (engine calls, open/autosave), OpenNotebooks (tabs, split), PinBoard, tools
+            ├── editor/             EditorController (engine calls, open/autosave), OpenNotebooks (tabs, split), PinBoard, tools,
+            │                       EditorPreferences (tools, brushes and input mode, saved in settings.json)
             ├── canvas/             NoteCanvas (input), painters (pages, PDF layer, ink), viewport, scene cache
             ├── services/           library (folders/notebooks on disk), PDF rasteriser (pdfrx), export/share
             ├── sync/               Google sign-in (google_auth, session_store), Drive backup
@@ -48,7 +49,7 @@ easynotes/
   - Each card has *Rename*, *Move to…* and *Delete*, via the ⋮ button, a long press or a right-click.
   - Notebooks autosave, and their card shows a thumbnail of the first page.
 - **Tabs.** Several notebooks and whiteboards stay open at once, as tabs in the editor's top bar (title and ×; a middle click closes too).
-  - Clicking a tab, or Ctrl+Tab / Ctrl+Shift+Tab, switches instantly. The tab left behind saves its edits and keeps its undo history, selection, scroll position and tools.
+  - Clicking a tab, or Ctrl+Tab / Ctrl+Shift+Tab, switches instantly. The tab left behind saves its edits and keeps its undo history, selection and scroll position. Tools are shared by all tabs (see *Settings that stay*).
   - **+** lists the most recently edited notebooks of the whole library and opens one in a new tab, or jumps to its tab if it is open already.
   - **Home** (and the back button / gesture) returns to the library and keeps the tabs open. Opening a notebook from the library adds a tab, and *N open tabs* in the library's top bar goes straight back.
   - Closing a tab saves it, drops its blank trailing pages and refreshes its thumbnail. Closing the last one returns to the library.
@@ -84,18 +85,33 @@ easynotes/
   - Whiteboards are scaled so their content fits the width of an A4 page (24 pt margins, never cut sideways) and continue on further A4 pages downwards.
   - **Smart page breaks:** when a page break would cut through a line of writing or a drawing, the break moves up into the gap above it (10 pt of padding), as long as that costs at most 35 % of the page. Taller items are cut as before. Only the export changes: the board's coordinates stay as they are.
   - *Show page guides* (whiteboard ⋮ menu, or the export dialog) draws dotted lines where the exported pages will break.
-- **Instant shape snap** (the magic-wand auto-correct toggle in the top bar, **off** whenever a notebook opens). Once switched on, Rust replaces strokes that look like a shape with clean geometry on pen-up:
-  - **Straight line**: an open stroke at least 48 units long whose samples all stay within 4.5 % of its length from the start–end chord. Lines within 5° of horizontal / vertical become exact.
-  - **Circle / ellipse**: the loop's area moments define the ellipse; every sample must lie close to it, the traced length must match its perimeter and there must be no sharp corner. Aspect ratios within 15 % of 1:1 make a circle.
-  - **Polygons** from Ramer–Douglas–Peucker corners, with sides that must be straight (and no straighter-than-the-corners curves):
-    - triangle: equilateral when nearly regular, otherwise the side nearest to horizontal is levelled;
+- **Shape snapping.** Rust replaces strokes that look like a shape with clean geometry, in two ways:
+  - **Draw and hold** (on by default; *Draw and hold to snap shapes* in the editor's ⋮ menu): finish a shape and keep the pen down and still for about 240 ms. The ink under the pen turns into the clean shape. Lifting the pen keeps it, and moving on (more than 12 px) turns it back into ink.
+    - "Still" means the pen's mean speed since it stopped stays under 40 px/s, give or take 4 px of hand tremor. This is measured in screen pixels, so it feels the same at any zoom. A pen that stops sending samples counts as still.
+    - Strokes that are not shapes stay ink, and each hold is tried once.
+  - **Instant snap** (the magic-wand auto-correct toggle in the top bar, **off** whenever a notebook opens): every stroke that looks like a shape snaps on pen-up.
+  - **Closing the loop.** A stroke counts as closed when its end comes back within **18 %** of its bounding-box diagonal of the start. The ends are joined before the shape is classified:
+    - an overshoot past the start is trimmed;
+    - a gap that cut a corner off is bridged through that corner.
+
+    A wider gap leaves an open stroke, which can only become a line.
+  - **Straight line**: an open stroke at least 48 units long whose samples all stay within 4.5 % of its length from the start–end chord (the Ramer–Douglas–Peucker test with no inner vertex). Lines within 5° of horizontal / vertical become exact.
+  - **Circle / ellipse**: the loop's area moments define the ellipse. Every sample must lie close to it, the traced length must match its perimeter, and there must be no sharp corner. Aspect ratios within 15 % of 1:1 make a circle.
+  - **Polygons** from Ramer–Douglas–Peucker corners, with sides that must be straight. Curves straighter than the corners are rejected; with 5+ corners, the bend from corner to corner is checked too.
+    - triangle: equilateral when nearly regular, otherwise the side nearest to horizontal is levelled. Slivers (an angle under 15°) stay ink.
     - rectangle / square: the sharp 90° snap, sloppy quadrilaterals are squared up;
+    - parallelogram: both pairs of sides parallel and the corners at least 14° away from 90°. The sides become exactly parallel; one that leans less becomes a rectangle.
     - trapezoid: one pair of sides parallel and the other clearly converging (made symmetric when the legs mirror each other);
     - pentagon to octagon: crisp straight sides, a regular polygon when sides and angles are uniform;
     - five-pointed star: a pentagram drawn in one stroke becomes a regular star.
   - Shapes keep the drawing direction, start at the vertex nearest pen-down, and rotations under 8° become axis-aligned.
-  - Closed letters written at text size ("O", "0", "D") stay ink: circles need a 56-unit diagonal and 5+-gons 40 units. Small boxes still snap.
-  - It takes 3–16 µs for a 600-sample stroke (release build).
+  - Handwriting stays ink. A pen resting at the start or end of a stroke is ignored, and closed letters written at text size ("O", "0", "D") stay ink: circles need a 56-unit diagonal, and polygons other than triangles and rectangles need 40 units. Small boxes still snap.
+  - It takes about 4–17 µs for a 600-sample stroke (release build).
+- **Settings that stay.** The active tool, each tool's colour and width (pen, pencil, highlighter, eraser), the sticky-note colour, the eraser mode, whiteboard page guides, *Draw and hold*, and the input mode (whether a stylus was seen, stylus-only drawing) are shared by every open notebook and whiteboard.
+  - They are restored when the app starts again.
+  - They are kept in `settings.json` in the app's support folder (`%APPDATA%\com.easynotes\EasyNotes` on Windows), not in `Documents/EasyNotes`, so they are never part of the Drive backup.
+  - Changes are written a moment after they happen and when the app is hidden or closed, atomically. A missing or damaged file means the defaults.
+  - The magic wand is not saved: it is off whenever a notebook opens.
 - **Undo / redo.** Every edit is one step: a stroke (including a snapped shape), a whole eraser drag (both erasers), moving, resizing, duplicating, cutting, pasting or deleting a selection, creating, editing, moving or deleting a sticky note, and *Clear all*.
   - Use the arrows next to the toolbar's grip, Ctrl+Z / Cmd+Z, and Ctrl+Y, Ctrl+Shift+Z or Cmd+Shift+Z.
   - Restored items get their old ids and z-order back, and the QuadTree, the selection and the page stack follow every step.
@@ -160,7 +176,7 @@ easynotes/
 | Device | Behaviour |
 |---|---|
 | Stylus | Draws / erases / selects with the active tool. Eraser end of the pen (`invertedStylus`) always erases. |
-| First stylus contact | Switches on **stylus-only** mode: fingers pan and zoom, touches during a pen stroke are ignored (palm rejection). |
+| First stylus contact | Switches on **stylus-only** mode: fingers pan and zoom, touches during a pen stroke are ignored (palm rejection). Remembered in every notebook and after a restart. |
 | Finger | Stylus-only on: one finger pans, two fingers pinch-zoom. Stylus-only off: one finger draws, two fingers navigate. Toggle in the top bar. |
 | Finger / pen on selection | Drag inside the box to move it, drag a corner handle to resize (Shift keeps the ratio). |
 | Mouse | Left button draws. Right/middle drag pans. Wheel scrolls (Shift = horizontal; reaching the end of the last page appends one); Ctrl+wheel zooms. Trackpad pinch zooms. |

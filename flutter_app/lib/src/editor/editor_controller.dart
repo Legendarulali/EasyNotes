@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:io' show Directory;
+import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
+import 'package:flutter/services.dart' show HapticFeedback;
 
 import '../canvas/painters.dart';
 import '../canvas/scene_cache.dart';
@@ -20,6 +22,7 @@ import '../rust/geometry/sticky_note.dart';
 import '../rust/geometry/stroke.dart';
 import '../services/library_service.dart';
 import '../services/pdf_backgrounds.dart';
+import 'editor_preferences.dart';
 import 'tools.dart';
 
 /// In-flight transform of the selection (preview only; committed on pointer-up).
@@ -118,12 +121,21 @@ enum EditorPane {
 /// The same notebook can be shown in both panes: there is still one document, one scene
 /// and one undo history, seen through two [Viewport]s ([viewOf]) that scroll and zoom
 /// independently.
+///
+/// Tools, brushes and the input mode are the app-wide [preferences], shared by every open
+/// notebook and kept between runs; shape auto-correct is this notebook's own (off when it
+/// opens).
 class EditorController extends ChangeNotifier {
-  EditorController({required this._entry, required this.library}) {
+  /// Without [preferences], the controller gets defaults of its own that are not saved.
+  EditorController({required this._entry, required this.library, EditorPreferences? preferences})
+    : _ownsPreferences = preferences == null,
+      preferences = preferences ?? EditorPreferences() {
     PencilGrain.ensureLoaded().then((_) {
       if (!_disposed) scene.markDirty();
     });
     viewport.onReachEnd = _appendPageNear;
+    _guidesShown = this.preferences.showPageGuides;
+    this.preferences.addListener(_preferencesChanged);
   }
 
   static const Duration autosaveDelay = Duration(seconds: 2);
@@ -133,6 +145,10 @@ class EditorController extends ChangeNotifier {
 
   final LibraryService library;
   NotebookEntry _entry;
+
+  /// Writing and input settings shared by all notebooks (see [EditorPreferences]).
+  final EditorPreferences preferences;
+  final bool _ownsPreferences;
 
   /// This notebook's document in the engine ([engine.activateDocument]).
   final int _slot = _nextSlot++;
@@ -173,11 +189,7 @@ class EditorController extends ChangeNotifier {
   Timer? _autosave;
   bool _disposed = false;
 
-  // Tools.
-  EditorTool _tool = EditorTool.pen;
-  final Map<EditorTool, BrushSettings> _brushes = Map.of(kDefaultBrushes);
-  Color _stickyColor = kStickySwatches.first;
-  EraserMode _eraserMode = EraserMode.partial;
+  // Paper.
   PaperStyle _paperStyle = PaperStyle.dictando;
   PaperSpec _paperSpec = const PaperSpec(
     kind: PaperKind.plain,
@@ -189,17 +201,18 @@ class EditorController extends ChangeNotifier {
     marginX: 0,
     marginColor: 0,
   );
-  /// Shape snapping is opt-in: every notebook opens with it off (magic-wand toggle).
+  /// Shape snapping on pen-up is opt-in: every notebook opens with it off (magic-wand
+  /// toggle, not one of the saved [preferences]).
   bool _autoCorrect = false;
-  bool _stylusOnly = false;
-  bool _stylusDetected = false;
 
   List<String> _selectedIds = const [];
   Rect? _selectionBounds;
   bool _hasClipboard = false;
   bool _canUndo = false;
   bool _canRedo = false;
-  bool _showPageGuides = false;
+
+  /// [EditorPreferences.showPageGuides] as [pageGuides] last followed it.
+  bool _guidesShown = false;
 
   /// Whiteboards with [showPageGuides] on: the part of the canvas each exported PDF page
   /// shows, in page order (empty otherwise). Updated after every edit.
@@ -216,28 +229,31 @@ class EditorController extends ChangeNotifier {
   List<CanvasPage> get pages => _pages;
   PdfBackgrounds? get pdfBackgrounds => _pdf;
 
-  EditorTool get tool => _tool;
-  EraserMode get eraserMode => _eraserMode;
+  EditorTool get tool => preferences.tool;
+  EraserMode get eraserMode => preferences.eraserMode;
   PaperStyle get paperStyle => _paperStyle;
   PaperSpec get paperSpec => _paperSpec;
   bool get autoCorrect => _autoCorrect;
-  bool get stylusOnly => _stylusOnly;
-  bool get stylusDetected => _stylusDetected;
+  bool get stylusOnly => preferences.stylusOnly;
+  bool get stylusDetected => preferences.stylusDetected;
+
+  /// "Draw and hold": holding the pen still at the end of a stroke snaps it to a shape.
+  bool get holdToSnap => preferences.holdToSnap;
   List<String> get selectedIds => _selectedIds;
   Rect? get selectionBounds => _selectionBounds;
   bool get hasSelection => _selectedIds.isNotEmpty;
   bool get hasClipboard => _hasClipboard;
-  Color get stickyColor => _stickyColor;
+  Color get stickyColor => preferences.stickyColor;
 
   /// Whether [undo] / [redo] would change the document (drives the toolbar buttons).
   bool get canUndo => _canUndo;
   bool get canRedo => _canRedo;
 
   /// Brush of the given tool (ink tools and eraser).
-  BrushSettings brushFor(EditorTool t) => _brushes[t] ?? kDefaultBrushes[EditorTool.pen]!;
+  BrushSettings brushFor(EditorTool t) => preferences.brushFor(t);
 
   /// Colour shown as "current" in the palette for the active tool.
-  Color get activeColor => _tool == EditorTool.stickyNote ? _stickyColor : brushFor(_tool).color;
+  Color get activeColor => tool == EditorTool.stickyNote ? stickyColor : brushFor(tool).color;
 
   /// The single selected sticky note, if the selection is exactly one note.
   StickyNote? get singleSelectedNote => _selectedIds.length == 1 ? scene.note(_selectedIds.first) : null;
@@ -246,7 +262,7 @@ class EditorController extends ChangeNotifier {
   List<StrokeRender> get selectedStrokes => [for (final id in _selectedIds) ?scene.stroke(id)?.render];
 
   /// Dotted lines where the PDF pages of a whiteboard will end ([pageGuides]).
-  bool get showPageGuides => _showPageGuides;
+  bool get showPageGuides => preferences.showPageGuides;
 
   /// The view of [pane]: each pane of the split screen scrolls and zooms on its own, even
   /// when both show this notebook.
@@ -312,6 +328,8 @@ class EditorController extends ChangeNotifier {
         _pdf = PdfBackgrounds(pdfFile.path)..open();
       }
       _opened = true;
+      // Page guides switched on (in another whiteboard, or before a restart) show at once.
+      _refreshPageGuides();
       viewport.fitWhenLaidOut();
     } catch (e) {
       _openError = e;
@@ -335,8 +353,9 @@ class EditorController extends ChangeNotifier {
 
   /// The tab is being hidden (another tab or the library takes over): drops what an
   /// in-flight gesture was previewing, closes an open undo group and writes pending edits.
-  /// Undo history, selection, viewport and tools stay as they are.
+  /// Undo history, selection and viewport stay as they are.
   Future<void> suspend({bool thumbnail = false}) {
+    _cancelHold();
     if (_bind()) {
       engine.cancelStroke();
       engine.endHistoryGroup();
@@ -367,13 +386,6 @@ class EditorController extends ChangeNotifier {
     }
     scene.markDirty();
     notifyListeners();
-  }
-
-  /// A new tab keeps the input mode the user already has: once a stylus was seen, fingers
-  /// navigate in every notebook.
-  void adoptInputMode(EditorController other) {
-    _stylusDetected = other._stylusDetected;
-    _stylusOnly = other._stylusOnly;
   }
 
   /// Saves pending edits (serialised: concurrent calls queue up). With [thumbnail], also
@@ -428,7 +440,7 @@ class EditorController extends ChangeNotifier {
     _autosave?.cancel();
     _autosave = Timer(autosaveDelay, save);
     _refreshHistory();
-    if (_showPageGuides) _refreshPageGuides();
+    if (showPageGuides) _refreshPageGuides();
   }
 
   void _refreshHistory() {
@@ -521,35 +533,36 @@ class EditorController extends ChangeNotifier {
 
   // ------------------------------------------------------------------ settings
 
+  /// The shared [preferences] changed (here or in another tab): every notebook follows.
+  void _preferencesChanged() {
+    if (_disposed) return;
+    if (preferences.showPageGuides != _guidesShown) {
+      _guidesShown = preferences.showPageGuides;
+      _refreshPageGuides();
+    }
+    notifyListeners();
+  }
+
   void selectTool(EditorTool t) {
-    if (t == _tool) return;
-    _tool = t;
+    if (t == tool) return;
     if (!t.isSelection && hasSelection) clearSelection(notify: false);
     live.setEraser(null, live.eraserRadius);
-    notifyListeners();
+    preferences.selectTool(t);
   }
 
-  void setEraserMode(EraserMode m) {
-    if (m == _eraserMode) return;
-    _eraserMode = m;
-    notifyListeners();
-  }
+  void setEraserMode(EraserMode m) => preferences.setEraserMode(m);
 
+  /// Colour of the active tool (the sticky-note colour for the sticky-note tool).
   void setColor(Color c) {
-    if (_tool == EditorTool.stickyNote) {
-      _stickyColor = c;
-    } else if (_brushes.containsKey(_tool)) {
-      _brushes[_tool] = _brushes[_tool]!.copyWith(color: c);
+    if (tool == EditorTool.stickyNote) {
+      preferences.setStickyColor(c);
+    } else {
+      preferences.setBrush(tool, brushFor(tool).copyWith(color: c));
     }
-    notifyListeners();
   }
 
-  void setWidth(double w) {
-    if (_brushes.containsKey(_tool)) {
-      _brushes[_tool] = _brushes[_tool]!.copyWith(width: w);
-      notifyListeners();
-    }
-  }
+  /// Width of the active ink tool or the eraser.
+  void setWidth(double w) => preferences.setBrush(tool, brushFor(tool).copyWith(width: w));
 
   void setPaperStyle(PaperStyle s) {
     if (s == _paperStyle || !_bind()) return;
@@ -563,37 +576,26 @@ class EditorController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Shows or hides the whiteboard's page-boundary guides (where the PDF export will
+  /// Shows or hides the whiteboards' page-boundary guides (where the PDF export will
   /// start each page). Has no effect on notebooks, which have real pages.
-  void setShowPageGuides(bool v) {
-    if (v == _showPageGuides) return;
-    _showPageGuides = v;
-    _refreshPageGuides();
-    notifyListeners();
-  }
+  void setShowPageGuides(bool v) => preferences.setShowPageGuides(v);
 
   void _refreshPageGuides() {
-    if (!_showPageGuides || isPaged || !_bind()) {
+    if (!showPageGuides || isPaged || !_bind()) {
       if (pageGuides.value.isNotEmpty) pageGuides.value = const [];
       return;
     }
     pageGuides.value = [for (final r in engine.whiteboardPageGuides()) r.toRect()];
   }
 
-  void setStylusOnly(bool v) {
-    _stylusOnly = v;
-    notifyListeners();
-  }
+  /// Turns "draw and hold" shape snapping on or off (every notebook).
+  void setHoldToSnap(bool v) => preferences.setHoldToSnap(v);
 
-  /// First stylus contact switches to "stylus draws, fingers navigate" (palm rejection).
-  /// Returns `true` the first time a stylus is seen.
-  bool registerStylus() {
-    if (_stylusDetected) return false;
-    _stylusDetected = true;
-    _stylusOnly = true;
-    notifyListeners();
-    return true;
-  }
+  void setStylusOnly(bool v) => preferences.setStylusOnly(v);
+
+  /// First stylus contact switches to "stylus draws, fingers navigate" (palm rejection),
+  /// in every notebook and from then on. Returns `true` the first time a stylus is seen.
+  bool registerStylus() => preferences.registerStylus();
 
   // ------------------------------------------------------------------ scene
 
@@ -622,8 +624,12 @@ class EditorController extends ChangeNotifier {
 
   // ------------------------------------------------------------------ drawing
 
-  void beginStroke(EditorTool tool, Offset world, double pressure) {
+  /// Starts a stroke at [world]. [scale] is the zoom of the pane it is drawn in (screen
+  /// pixels per world unit): "draw and hold" judges the pen's stillness on screen.
+  void beginStroke(EditorTool tool, Offset world, double pressure, {double scale = 1}) {
     if (!_bind()) return;
+    _cancelHold();
+    _strokeScale = scale;
     final t = tool.engineTool ?? ToolType.pen;
     engine.beginStroke(tool: t, brush: brushFor(tool).toEngine());
     addPoint(world, pressure);
@@ -631,9 +637,12 @@ class EditorController extends ChangeNotifier {
 
   void addPoint(Offset world, double pressure) {
     if (!_bind()) return;
-    engine.addPoint(
-      point: StrokePoint(x: world.dx, y: world.dy, pressure: pressure),
-    );
+    final point = StrokePoint(x: world.dx, y: world.dy, pressure: pressure);
+    if (holdToSnap) {
+      _scheduleHold(engine.addTimedPoint(point: point, timeMs: _holdNow, pxPerUnit: _strokeScale));
+    } else {
+      engine.addPoint(point: point);
+    }
     live.setPreview(engine.currentStrokePreview());
     // Writing into the last 50 units of the last page opens the next page under the pen.
     final end = viewport.contentHeight;
@@ -641,8 +650,10 @@ class EditorController extends ChangeNotifier {
   }
 
   /// Commits the stroke. With [autoCorrect] on, shape snapping happens inside this call,
-  /// so the snapped shape is what the next frame shows.
+  /// so the snapped shape is what the next frame shows; a stroke a held pen already
+  /// snapped is committed as that shape either way.
   void finishStroke(EditorTool tool) {
+    _cancelHold();
     if (!_bind()) return;
     final t = tool.engineTool ?? ToolType.pen;
     final render = engine.finishStroke(tool: t, autoCorrect: _autoCorrect);
@@ -654,8 +665,61 @@ class EditorController extends ChangeNotifier {
   }
 
   void cancelStroke() {
+    _cancelHold();
     if (_bind()) engine.cancelStroke();
     live.setPreview(null);
+  }
+
+  // ------------------------------------------------------------------ draw and hold
+
+  /// Clock of "draw and hold" in milliseconds: sample times and the check after a hold
+  /// are read from the same one (pointer timestamps come from another clock).
+  static final Stopwatch _holdClock = Stopwatch()..start();
+  static double get _holdNow => _holdClock.elapsedMicroseconds / 1000;
+
+  /// Zoom of the pane the stroke in progress is drawn in.
+  double _strokeScale = 1;
+
+  /// When (on [_holdNow]'s clock) the pen will have been held still long enough to snap,
+  /// as the engine last said; `null` when there is nothing to try.
+  double? _holdDue;
+  Timer? _holdTimer;
+
+  /// Keeps one timer for the hold: a pen that keeps moving only pushes [_holdDue] later
+  /// (the timer then fires early and waits again), a still pen sends no samples at all.
+  void _scheduleHold(double? due) {
+    _holdDue = due;
+    if (due == null) {
+      _holdTimer?.cancel();
+      _holdTimer = null;
+      return;
+    }
+    _holdTimer ??= Timer(_untilHold(due), _onHoldTimer);
+  }
+
+  static Duration _untilHold(double due) => Duration(microseconds: math.max(0, ((due - _holdNow) * 1000).ceil()));
+
+  void _onHoldTimer() {
+    _holdTimer = null;
+    final due = _holdDue;
+    if (due == null || _disposed) return;
+    if (_holdNow < due) {
+      _holdTimer = Timer(_untilHold(due), _onHoldTimer);
+      return;
+    }
+    _holdDue = null;
+    if (!_bind()) return;
+    final render = engine.snapHeldStroke(timeMs: _holdNow);
+    if (render == null) return;
+    // The clean shape replaces the ink under the pen; lifting it keeps the shape.
+    live.setPreview(render);
+    unawaited(HapticFeedback.selectionClick().catchError((Object _) {}));
+  }
+
+  void _cancelHold() {
+    _holdTimer?.cancel();
+    _holdTimer = null;
+    _holdDue = null;
   }
 
   double get eraserRadius => brushFor(EditorTool.eraser).width / 2;
@@ -670,7 +734,7 @@ class EditorController extends ChangeNotifier {
       x1: to.dx,
       y1: to.dy,
       radius: eraserRadius,
-      mode: _eraserMode,
+      mode: eraserMode,
     );
     live.setEraser(to, eraserRadius, view: view);
     if (delta.removedIds.isEmpty && delta.upsertedStrokes.isEmpty) return;
@@ -779,7 +843,7 @@ class EditorController extends ChangeNotifier {
       y: world.dy,
       width: 200,
       height: 150,
-      color: _stickyColor.toARGB32(),
+      color: stickyColor.toARGB32(),
       text: '',
     );
     scene.upsertNote(note);
@@ -810,6 +874,9 @@ class EditorController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _autosave?.cancel();
+    _cancelHold();
+    preferences.removeListener(_preferencesChanged);
+    if (_ownsPreferences) preferences.dispose();
     // Frees the engine document (with its undo history). Unsaved edits are gone: call
     // [close] first to keep them.
     if (_installed) engine.closeDocument(slot: _slot);

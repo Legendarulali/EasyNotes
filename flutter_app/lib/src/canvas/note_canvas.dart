@@ -211,7 +211,7 @@ class _NoteCanvasState extends State<NoteCanvas> {
       case EditorTool.pencil:
       case EditorTool.highlighter:
         if (c.hasSelection) c.clearSelection();
-        c.beginStroke(tool, world, _pressure(e));
+        c.beginStroke(tool, world, _pressure(e), scale: vp.scale);
         _mode = _Mode.drawing;
       case EditorTool.eraser:
         _mode = _Mode.erasing;

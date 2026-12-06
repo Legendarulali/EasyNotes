@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'screens/home_screen.dart';
+import 'src/editor/editor_preferences.dart';
 import 'src/rust/api/stroke_api.dart' as engine;
 import 'src/rust/frb_generated.dart';
 import 'src/services/library_service.dart';
@@ -17,13 +18,25 @@ Future<void> main() async {
   await RustLib.init();
   await _registerPdfFont();
   final library = await LibraryService.open();
+  final preferences = await _loadPreferences();
   final sync = SyncService(library: library, auth: GoogleAuth.forPlatform());
   // Restoring the Google session must never delay the first frame.
   unawaited(sync.start());
   // Neither may the (daily, silent when offline) look for a newer release.
   final updates = UpdateService(library: library);
   unawaited(updates.check());
-  runApp(EasyNotesApp(library: library, sync: sync, updates: updates));
+  runApp(EasyNotesApp(library: library, sync: sync, updates: updates, preferences: preferences));
+}
+
+/// Tools, brushes and input mode as they were when the app last ran (defaults, unsaved,
+/// if the settings folder cannot be found).
+Future<EditorPreferences> _loadPreferences() async {
+  try {
+    return await EditorPreferences.load(await FilePreferencesStore.standard());
+  } catch (e) {
+    debugPrint('Editor settings unavailable, using the defaults: $e');
+    return EditorPreferences();
+  }
 }
 
 /// Hands the bundled Roboto font to the Rust PDF exporter so sticky-note text with
@@ -60,15 +73,19 @@ ThemeData buildEasyNotesTheme() {
 }
 
 /// Root widget. Also pushes the library to Google Drive when the app goes to the
-/// background or is about to exit (open notebooks are saved first).
+/// background or is about to exit (open notebooks are saved first), and saves the editor
+/// settings then.
 class EasyNotesApp extends StatefulWidget {
-  const EasyNotesApp({super.key, required this.library, required this.sync, this.updates});
+  const EasyNotesApp({super.key, required this.library, required this.sync, this.updates, this.preferences});
 
   final LibraryService library;
   final SyncService sync;
 
   /// Announces newer releases on the home screen (none in tests).
   final UpdateService? updates;
+
+  /// Writing and input settings shared by every notebook (unsaved defaults when absent).
+  final EditorPreferences? preferences;
 
   @override
   State<EasyNotesApp> createState() => _EasyNotesAppState();
@@ -81,9 +98,14 @@ class _EasyNotesAppState extends State<EasyNotesApp> {
   void initState() {
     super.initState();
     _lifecycle = AppLifecycleListener(
-      onHide: () => unawaited(widget.sync.flush()),
+      onHide: () {
+        unawaited(widget.preferences?.flush());
+        unawaited(widget.sync.flush());
+      },
       onExitRequested: () async {
-        // Desktop window closing: finish the backup (bounded) before the process ends.
+        // Desktop window closing: save the settings and finish the backup (bounded) before
+        // the process ends.
+        await widget.preferences?.flush();
         await widget.sync.flush(timeout: const Duration(seconds: 15));
         return AppExitResponse.exit;
       },
@@ -103,7 +125,12 @@ class _EasyNotesAppState extends State<EasyNotesApp> {
       debugShowCheckedModeBanner: false,
       theme: buildEasyNotesTheme(),
       themeMode: ThemeMode.dark,
-      home: HomeScreen(library: widget.library, sync: widget.sync, updates: widget.updates),
+      home: HomeScreen(
+        library: widget.library,
+        sync: widget.sync,
+        updates: widget.updates,
+        preferences: widget.preferences,
+      ),
     );
   }
 }

@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import '../services/library_service.dart';
 import '../sync/sync_service.dart';
 import 'editor_controller.dart';
+import 'editor_preferences.dart';
 import 'pin_board.dart';
 
 /// The notebooks open as editor tabs, in tab order, and what is on screen: one notebook,
@@ -20,7 +21,10 @@ import 'pin_board.dart';
 /// With a split screen, the *focused* pane (the one last touched) is the one the tab
 /// strip, the toolbar and the keyboard work on: picking a tab shows it in that pane.
 class OpenNotebooks extends ChangeNotifier {
-  OpenNotebooks({required this.library, required this.sync});
+  /// Without [preferences], the tabs share defaults of their own that are not saved.
+  OpenNotebooks({required this.library, required this.sync, EditorPreferences? preferences})
+    : _ownsPreferences = preferences == null,
+      preferences = preferences ?? EditorPreferences();
 
   /// Narrowest share of the width either split pane can be dragged to.
   static const double minSplitRatio = 0.2;
@@ -33,6 +37,10 @@ class OpenNotebooks extends ChangeNotifier {
   /// Reference snapshots pinned over the canvas. They stay while tabs and panes change,
   /// and are never saved.
   final PinBoard pins = PinBoard();
+
+  /// Tools, brushes and input mode, shared by every tab (and kept between runs).
+  final EditorPreferences preferences;
+  final bool _ownsPreferences;
 
   /// Where the tabs' messages (e.g. a failed save) are shown; set by the editor screen.
   void Function(String message)? onMessage;
@@ -97,10 +105,9 @@ class OpenNotebooks extends ChangeNotifier {
       return existing;
     }
     final previous = focused;
-    final c = EditorController(entry: entry, library: library)
+    final c = EditorController(entry: entry, library: library, preferences: preferences)
       ..onMessage = _message
       ..onSaved = sync.markPending;
-    if (previous != null) c.adoptInputMode(previous);
     sync.registerSaver(c, () => c.save(thumbnail: true));
     final at = previous == null ? _tabs.length : _tabs.indexOf(previous) + 1;
     _tabs.insert(at, c);
@@ -294,6 +301,7 @@ class OpenNotebooks extends ChangeNotifier {
     _active = -1;
     _endSplit();
     pins.dispose();
+    if (_ownsPreferences) preferences.dispose();
     super.dispose();
   }
 }

@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1580954730;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 439633372;
 
 // Section: executor
 
@@ -166,6 +166,42 @@ fn wire__crate__api__stroke_api__add_points_impl(
                 let output_ok = Ok::<_, ()>({
                     crate::api::stroke_api::add_points(api_points);
                 })?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__stroke_api__add_timed_point_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "add_timed_point",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_point = <crate::geometry::point::StrokePoint>::sse_decode(&mut deserializer);
+            let api_time_ms = <f64>::sse_decode(&mut deserializer);
+            let api_px_per_unit = <f32>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::stroke_api::add_timed_point(
+                    api_point,
+                    api_time_ms,
+                    api_px_per_unit,
+                ))?;
                 std::result::Result::Ok(output_ok)
             })())
         },
@@ -1710,6 +1746,36 @@ fn wire__crate__api__stroke_api__set_selection_impl(
         },
     )
 }
+fn wire__crate__api__stroke_api__snap_held_stroke_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "snap_held_stroke",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_time_ms = <f64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::stroke_api::snap_held_stroke(api_time_ms))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
 fn wire__crate__api__stroke_api__sticky_note_at_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -2021,6 +2087,13 @@ impl SseDecode for f32 {
     }
 }
 
+impl SseDecode for f64 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        deserializer.cursor.read_f64::<NativeEndian>().unwrap()
+    }
+}
+
 impl SseDecode for i32 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -2177,6 +2250,17 @@ impl SseDecode for Option<crate::geometry::shape_detector::DetectedShape> {
             return Some(
                 <crate::geometry::shape_detector::DetectedShape>::sse_decode(deserializer),
             );
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<f64> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<f64>::sse_decode(deserializer));
         } else {
             return None;
         }
@@ -2401,12 +2485,13 @@ impl SseDecode for crate::geometry::shape_detector::ShapeClass {
             4 => crate::geometry::shape_detector::ShapeClass::Rectangle,
             5 => crate::geometry::shape_detector::ShapeClass::Square,
             6 => crate::geometry::shape_detector::ShapeClass::Trapezoid,
-            7 => crate::geometry::shape_detector::ShapeClass::Quadrilateral,
-            8 => crate::geometry::shape_detector::ShapeClass::Pentagon,
-            9 => crate::geometry::shape_detector::ShapeClass::Hexagon,
-            10 => crate::geometry::shape_detector::ShapeClass::Heptagon,
-            11 => crate::geometry::shape_detector::ShapeClass::Octagon,
-            12 => crate::geometry::shape_detector::ShapeClass::Star,
+            7 => crate::geometry::shape_detector::ShapeClass::Parallelogram,
+            8 => crate::geometry::shape_detector::ShapeClass::Quadrilateral,
+            9 => crate::geometry::shape_detector::ShapeClass::Pentagon,
+            10 => crate::geometry::shape_detector::ShapeClass::Hexagon,
+            11 => crate::geometry::shape_detector::ShapeClass::Heptagon,
+            12 => crate::geometry::shape_detector::ShapeClass::Octagon,
+            13 => crate::geometry::shape_detector::ShapeClass::Star,
             _ => unreachable!("Invalid variant for ShapeClass: {}", inner),
         };
     }
@@ -2533,17 +2618,17 @@ fn pde_ffi_dispatcher_primary_impl(
 ) {
     // Codec=Pde (Serialization + dispatch), see doc to use other codecs
     match func_id {
-        29 => wire__crate__api__stroke_api__export_to_pdf_impl(port, ptr, rust_vec_len, data_len),
-        30 => wire__crate__api__stroke_api__export_to_pdf_bytes_impl(
+        30 => wire__crate__api__stroke_api__export_to_pdf_impl(port, ptr, rust_vec_len, data_len),
+        31 => wire__crate__api__stroke_api__export_to_pdf_bytes_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        35 => wire__crate__api__stroke_api__import_pdf_impl(port, ptr, rust_vec_len, data_len),
-        36 => wire__crate__api__stroke_api__init_app_impl(port, ptr, rust_vec_len, data_len),
-        37 => wire__crate__api__stroke_api__load_document_impl(port, ptr, rust_vec_len, data_len),
-        47 => wire__crate__api__stroke_api__save_document_impl(port, ptr, rust_vec_len, data_len),
+        36 => wire__crate__api__stroke_api__import_pdf_impl(port, ptr, rust_vec_len, data_len),
+        37 => wire__crate__api__stroke_api__init_app_impl(port, ptr, rust_vec_len, data_len),
+        38 => wire__crate__api__stroke_api__load_document_impl(port, ptr, rust_vec_len, data_len),
+        48 => wire__crate__api__stroke_api__save_document_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -2560,63 +2645,65 @@ fn pde_ffi_dispatcher_sync_impl(
         2 => wire__crate__api__stroke_api__active_document_impl(ptr, rust_vec_len, data_len),
         3 => wire__crate__api__stroke_api__add_point_impl(ptr, rust_vec_len, data_len),
         4 => wire__crate__api__stroke_api__add_points_impl(ptr, rust_vec_len, data_len),
-        5 => wire__crate__api__stroke_api__append_page_impl(ptr, rust_vec_len, data_len),
-        6 => {
+        5 => wire__crate__api__stroke_api__add_timed_point_impl(ptr, rust_vec_len, data_len),
+        6 => wire__crate__api__stroke_api__append_page_impl(ptr, rust_vec_len, data_len),
+        7 => {
             wire__crate__api__stroke_api__append_page_if_near_end_impl(ptr, rust_vec_len, data_len)
         }
-        7 => wire__crate__api__stroke_api__begin_history_group_impl(ptr, rust_vec_len, data_len),
-        8 => wire__crate__api__stroke_api__begin_stroke_impl(ptr, rust_vec_len, data_len),
-        9 => wire__crate__api__stroke_api__can_redo_impl(ptr, rust_vec_len, data_len),
-        10 => wire__crate__api__stroke_api__can_undo_impl(ptr, rust_vec_len, data_len),
-        11 => wire__crate__api__stroke_api__cancel_stroke_impl(ptr, rust_vec_len, data_len),
-        12 => wire__crate__api__stroke_api__clear_selection_impl(ptr, rust_vec_len, data_len),
-        13 => wire__crate__api__stroke_api__close_document_impl(ptr, rust_vec_len, data_len),
-        14 => wire__crate__api__stroke_api__content_bounds_impl(ptr, rust_vec_len, data_len),
-        15 => wire__crate__api__stroke_api__copy_selection_impl(ptr, rust_vec_len, data_len),
-        16 => wire__crate__api__stroke_api__create_sticky_note_impl(ptr, rust_vec_len, data_len),
-        17 => {
+        8 => wire__crate__api__stroke_api__begin_history_group_impl(ptr, rust_vec_len, data_len),
+        9 => wire__crate__api__stroke_api__begin_stroke_impl(ptr, rust_vec_len, data_len),
+        10 => wire__crate__api__stroke_api__can_redo_impl(ptr, rust_vec_len, data_len),
+        11 => wire__crate__api__stroke_api__can_undo_impl(ptr, rust_vec_len, data_len),
+        12 => wire__crate__api__stroke_api__cancel_stroke_impl(ptr, rust_vec_len, data_len),
+        13 => wire__crate__api__stroke_api__clear_selection_impl(ptr, rust_vec_len, data_len),
+        14 => wire__crate__api__stroke_api__close_document_impl(ptr, rust_vec_len, data_len),
+        15 => wire__crate__api__stroke_api__content_bounds_impl(ptr, rust_vec_len, data_len),
+        16 => wire__crate__api__stroke_api__copy_selection_impl(ptr, rust_vec_len, data_len),
+        17 => wire__crate__api__stroke_api__create_sticky_note_impl(ptr, rust_vec_len, data_len),
+        18 => {
             wire__crate__api__stroke_api__current_stroke_preview_impl(ptr, rust_vec_len, data_len)
         }
-        18 => wire__crate__api__stroke_api__cut_selection_impl(ptr, rust_vec_len, data_len),
-        19 => wire__crate__api__stroke_api__delete_items_impl(ptr, rust_vec_len, data_len),
-        20 => wire__crate__api__stroke_api__delete_selection_impl(ptr, rust_vec_len, data_len),
-        21 => wire__crate__api__stroke_api__detect_shape_impl(ptr, rust_vec_len, data_len),
-        22 => wire__crate__api__stroke_api__document_info_impl(ptr, rust_vec_len, data_len),
-        23 => wire__crate__api__stroke_api__document_pages_impl(ptr, rust_vec_len, data_len),
-        24 => wire__crate__api__stroke_api__document_revision_impl(ptr, rust_vec_len, data_len),
-        25 => wire__crate__api__stroke_api__duplicate_selection_impl(ptr, rust_vec_len, data_len),
-        26 => wire__crate__api__stroke_api__end_history_group_impl(ptr, rust_vec_len, data_len),
-        27 => wire__crate__api__stroke_api__erase_along_impl(ptr, rust_vec_len, data_len),
-        28 => wire__crate__api__stroke_api__erase_at_impl(ptr, rust_vec_len, data_len),
-        31 => wire__crate__api__stroke_api__finish_stroke_impl(ptr, rust_vec_len, data_len),
-        32 => wire__crate__api__stroke_api__get_scene_impl(ptr, rust_vec_len, data_len),
-        33 => wire__crate__api__stroke_api__get_selection_impl(ptr, rust_vec_len, data_len),
-        34 => wire__crate__api__stroke_api__has_clipboard_impl(ptr, rust_vec_len, data_len),
-        38 => wire__crate__api__stroke_api__max_page_count_impl(ptr, rust_vec_len, data_len),
-        39 => wire__crate__api__stroke_api__new_document_impl(ptr, rust_vec_len, data_len),
-        40 => wire__crate__api__stroke_api__open_documents_impl(ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__stroke_api__page_count_impl(ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__stroke_api__paper_spec_impl(ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__stroke_api__paste_clipboard_impl(ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__stroke_api__recolor_selection_impl(ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__stroke_api__redo_impl(ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__stroke_api__reset_document_impl(ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__stroke_api__select_at_impl(ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__stroke_api__select_in_lasso_impl(ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__stroke_api__select_in_region_impl(ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__stroke_api__set_export_font_impl(ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__stroke_api__set_paper_style_impl(ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__stroke_api__set_selection_impl(ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__stroke_api__sticky_note_at_impl(ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__stroke_api__transform_selection_impl(ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__stroke_api__trim_trailing_blank_pages_impl(
+        19 => wire__crate__api__stroke_api__cut_selection_impl(ptr, rust_vec_len, data_len),
+        20 => wire__crate__api__stroke_api__delete_items_impl(ptr, rust_vec_len, data_len),
+        21 => wire__crate__api__stroke_api__delete_selection_impl(ptr, rust_vec_len, data_len),
+        22 => wire__crate__api__stroke_api__detect_shape_impl(ptr, rust_vec_len, data_len),
+        23 => wire__crate__api__stroke_api__document_info_impl(ptr, rust_vec_len, data_len),
+        24 => wire__crate__api__stroke_api__document_pages_impl(ptr, rust_vec_len, data_len),
+        25 => wire__crate__api__stroke_api__document_revision_impl(ptr, rust_vec_len, data_len),
+        26 => wire__crate__api__stroke_api__duplicate_selection_impl(ptr, rust_vec_len, data_len),
+        27 => wire__crate__api__stroke_api__end_history_group_impl(ptr, rust_vec_len, data_len),
+        28 => wire__crate__api__stroke_api__erase_along_impl(ptr, rust_vec_len, data_len),
+        29 => wire__crate__api__stroke_api__erase_at_impl(ptr, rust_vec_len, data_len),
+        32 => wire__crate__api__stroke_api__finish_stroke_impl(ptr, rust_vec_len, data_len),
+        33 => wire__crate__api__stroke_api__get_scene_impl(ptr, rust_vec_len, data_len),
+        34 => wire__crate__api__stroke_api__get_selection_impl(ptr, rust_vec_len, data_len),
+        35 => wire__crate__api__stroke_api__has_clipboard_impl(ptr, rust_vec_len, data_len),
+        39 => wire__crate__api__stroke_api__max_page_count_impl(ptr, rust_vec_len, data_len),
+        40 => wire__crate__api__stroke_api__new_document_impl(ptr, rust_vec_len, data_len),
+        41 => wire__crate__api__stroke_api__open_documents_impl(ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__stroke_api__page_count_impl(ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__stroke_api__paper_spec_impl(ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__stroke_api__paste_clipboard_impl(ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__stroke_api__recolor_selection_impl(ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__stroke_api__redo_impl(ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__stroke_api__reset_document_impl(ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__stroke_api__select_at_impl(ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__stroke_api__select_in_lasso_impl(ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__stroke_api__select_in_region_impl(ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__stroke_api__set_export_font_impl(ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__stroke_api__set_paper_style_impl(ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__stroke_api__set_selection_impl(ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__stroke_api__snap_held_stroke_impl(ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__stroke_api__sticky_note_at_impl(ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__stroke_api__transform_selection_impl(ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__stroke_api__trim_trailing_blank_pages_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        57 => wire__crate__api__stroke_api__undo_impl(ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__stroke_api__update_sticky_note_impl(ptr, rust_vec_len, data_len),
-        59 => {
+        59 => wire__crate__api__stroke_api__undo_impl(ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__stroke_api__update_sticky_note_impl(ptr, rust_vec_len, data_len),
+        61 => {
             wire__crate__api__stroke_api__whiteboard_page_guides_impl(ptr, rust_vec_len, data_len)
         }
         _ => unreachable!(),
@@ -2973,12 +3060,13 @@ impl flutter_rust_bridge::IntoDart for crate::geometry::shape_detector::ShapeCla
             Self::Rectangle => 4.into_dart(),
             Self::Square => 5.into_dart(),
             Self::Trapezoid => 6.into_dart(),
-            Self::Quadrilateral => 7.into_dart(),
-            Self::Pentagon => 8.into_dart(),
-            Self::Hexagon => 9.into_dart(),
-            Self::Heptagon => 10.into_dart(),
-            Self::Octagon => 11.into_dart(),
-            Self::Star => 12.into_dart(),
+            Self::Parallelogram => 7.into_dart(),
+            Self::Quadrilateral => 8.into_dart(),
+            Self::Pentagon => 9.into_dart(),
+            Self::Hexagon => 10.into_dart(),
+            Self::Heptagon => 11.into_dart(),
+            Self::Octagon => 12.into_dart(),
+            Self::Star => 13.into_dart(),
             _ => unreachable!(),
         }
     }
@@ -3220,6 +3308,13 @@ impl SseEncode for f32 {
     }
 }
 
+impl SseEncode for f64 {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        serializer.cursor.write_f64::<NativeEndian>(self).unwrap();
+    }
+}
+
 impl SseEncode for i32 {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -3343,6 +3438,16 @@ impl SseEncode for Option<crate::geometry::shape_detector::DetectedShape> {
         <bool>::sse_encode(self.is_some(), serializer);
         if let Some(value) = self {
             <crate::geometry::shape_detector::DetectedShape>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<f64> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <f64>::sse_encode(value, serializer);
         }
     }
 }
@@ -3526,12 +3631,13 @@ impl SseEncode for crate::geometry::shape_detector::ShapeClass {
                 crate::geometry::shape_detector::ShapeClass::Rectangle => 4,
                 crate::geometry::shape_detector::ShapeClass::Square => 5,
                 crate::geometry::shape_detector::ShapeClass::Trapezoid => 6,
-                crate::geometry::shape_detector::ShapeClass::Quadrilateral => 7,
-                crate::geometry::shape_detector::ShapeClass::Pentagon => 8,
-                crate::geometry::shape_detector::ShapeClass::Hexagon => 9,
-                crate::geometry::shape_detector::ShapeClass::Heptagon => 10,
-                crate::geometry::shape_detector::ShapeClass::Octagon => 11,
-                crate::geometry::shape_detector::ShapeClass::Star => 12,
+                crate::geometry::shape_detector::ShapeClass::Parallelogram => 7,
+                crate::geometry::shape_detector::ShapeClass::Quadrilateral => 8,
+                crate::geometry::shape_detector::ShapeClass::Pentagon => 9,
+                crate::geometry::shape_detector::ShapeClass::Hexagon => 10,
+                crate::geometry::shape_detector::ShapeClass::Heptagon => 11,
+                crate::geometry::shape_detector::ShapeClass::Octagon => 12,
+                crate::geometry::shape_detector::ShapeClass::Star => 13,
                 _ => {
                     unimplemented!("");
                 }

@@ -29,10 +29,11 @@ pub use pdf_importer::ImportedPdf;
 pub use storage::DocumentData;
 pub use workspace::Workspace;
 
+use crate::geometry::shape_detector::DWELL_RELEASE_PX;
 use crate::geometry::stroke::process_input;
 use crate::geometry::{
-    detect_shape, Brush, ShapeKind, StickyNote, Stroke, StrokePoint, StrokeRender, ToolType,
-    TransformMatrix, Vec2, ViewportRect,
+    detect_shape, Brush, DwellDetector, ShapeKind, StickyNote, Stroke, StrokePoint, StrokeRender,
+    ToolType, TransformMatrix, Vec2, ViewportRect,
 };
 use crate::spatial::hit_test::{distance_to_polyline, point_in_polygon};
 use crate::spatial::{BoundsTransform, QuadTree};
@@ -101,6 +102,27 @@ struct PendingStroke {
     tool: ToolType,
     brush: Brush,
     points: Vec<StrokePoint>,
+    /// "Draw and hold": is the pen being held still ([`Engine::add_timed_point`])?
+    dwell: DwellDetector,
+    /// The clean shape a hold snapped the stroke to (committed on pen-up), and where the
+    /// pen was held.
+    held: Option<(Stroke, Vec2)>,
+    /// The hold ([`DwellDetector::episode`]) a snap was last tried for: a stroke that is
+    /// not a shape is not recognised again until the pen moves on.
+    tried: Option<u32>,
+}
+
+impl PendingStroke {
+    fn new(tool: ToolType, brush: Brush, capacity: usize) -> Self {
+        Self {
+            tool,
+            brush,
+            points: Vec::with_capacity(capacity),
+            dwell: DwellDetector::new(),
+            held: None,
+            tried: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -563,11 +585,7 @@ impl Engine {
     // ------------------------------------------------------------------ drawing
 
     pub fn begin_stroke(&mut self, tool: ToolType, brush: Brush) {
-        self.pending = Some(PendingStroke {
-            tool,
-            brush,
-            points: Vec::with_capacity(256),
-        });
+        self.pending = Some(PendingStroke::new(tool, brush, 256));
     }
 
     /// Appends an input sample. On paged documents the sample is clamped to the page
@@ -579,12 +597,80 @@ impl Engine {
         } else {
             point
         };
-        let pending = self.pending.get_or_insert_with(|| PendingStroke {
-            tool: ToolType::Pen,
-            brush: Brush::default(),
-            points: Vec::new(),
-        });
+        let pending = self
+            .pending
+            .get_or_insert_with(|| PendingStroke::new(ToolType::Pen, Brush::default(), 0));
         pending.points.push(point);
+    }
+
+    /// Live input for "draw and hold": [`add_point`](Self::add_point) for a sample taken
+    /// at `time_ms` (a clock in milliseconds that doesn't run backwards; the same one for
+    /// [`snap_held_stroke`](Self::snap_held_stroke)) while the view shows `px_per_unit`
+    /// screen pixels per world unit.
+    ///
+    /// A snap made by a hold is dropped once the pen moves [`DWELL_RELEASE_PX`] away from
+    /// where it was held: the stroke goes on as ink. Returns when (same clock) the pen
+    /// will have been held still long enough to snap, if it doesn't move again; `None`
+    /// when no snap is to be tried (already snapped, tried for this hold, not ink).
+    pub fn add_timed_point(
+        &mut self,
+        point: StrokePoint,
+        time_ms: f64,
+        px_per_unit: f32,
+    ) -> Option<f64> {
+        self.add_point(point);
+        let pending = self.pending.as_mut()?;
+        let at = pending.points.last()?.pos();
+        pending.dwell.push(at, time_ms, px_per_unit);
+        let scale = if px_per_unit.is_finite() && px_per_unit > 0.0 {
+            px_per_unit
+        } else {
+            1.0
+        };
+        if let Some((_, held_at)) = &pending.held {
+            if held_at.distance(at) * scale > DWELL_RELEASE_PX {
+                pending.held = None;
+            }
+        }
+        if pending.held.is_some()
+            || !pending.tool.is_ink()
+            || pending.tried == Some(pending.dwell.episode())
+        {
+            return None;
+        }
+        pending.dwell.due_ms()
+    }
+
+    /// "Draw and hold": at `time_ms`, when the pen has been held still for
+    /// [`DWELL_MS`](crate::geometry::shape_detector::DWELL_MS) at the end of the stroke in
+    /// progress, snaps the stroke to the clean shape it looks like (one try per hold).
+    /// Returns its render — the live preview from now on, and what
+    /// [`finish_stroke`](Self::finish_stroke) commits unless the pen moves on — or `None`.
+    pub fn snap_held_stroke(&mut self, time_ms: f64) -> Option<StrokeRender> {
+        let mut pending = self.pending.take()?;
+        let render = self.try_hold(&mut pending, time_ms);
+        self.pending = Some(pending);
+        render
+    }
+
+    fn try_hold(&self, pending: &mut PendingStroke, time_ms: f64) -> Option<StrokeRender> {
+        let episode = pending.dwell.episode();
+        if pending.held.is_some()
+            || !pending.tool.is_ink()
+            || pending.tried == Some(episode)
+            || !pending.dwell.is_held(time_ms)
+        {
+            return None;
+        }
+        pending.tried = Some(episode);
+        let stroke = self.build_stroke(pending, pending.tool, true)?;
+        if stroke.shape == ShapeKind::Freehand {
+            return None;
+        }
+        let mut render = stroke.render();
+        render.id = "preview".into();
+        pending.held = Some((stroke, pending.dwell.position()));
+        Some(render)
     }
 
     pub fn cancel_stroke(&mut self) {
@@ -631,23 +717,28 @@ impl Engine {
         })
     }
 
-    /// Render of the stroke currently being drawn (same tessellation as the final one).
+    /// Render of the stroke currently being drawn (same tessellation as the final one):
+    /// the clean shape once a hold snapped it ([`snap_held_stroke`](Self::snap_held_stroke)).
     pub fn preview(&self) -> Option<StrokeRender> {
         let pending = self.pending.as_ref()?;
         if !pending.tool.is_ink() {
             return None;
         }
-        let mut s = self.build_stroke(pending, pending.tool, false)?;
+        let mut s = match &pending.held {
+            Some((held, _)) => held.clone(),
+            None => self.build_stroke(pending, pending.tool, false)?,
+        };
         s.id = "preview".into();
         Some(s.render())
     }
 
     /// Commits the pending stroke. With `auto_correct`, strokes that look like a line, a
     /// circle / ellipse, a polygon or a star are snapped to clean geometry right here, on
-    /// pen-up (see [`crate::geometry::shape_detector`]). The eraser tool erases along the
-    /// gesture instead (stroke mode, one undo step).
+    /// pen-up (see [`crate::geometry::shape_detector`]); a stroke a hold already snapped
+    /// ([`snap_held_stroke`](Self::snap_held_stroke)) is committed as that shape either
+    /// way. The eraser tool erases along the gesture instead (stroke mode, one undo step).
     pub fn finish_stroke(&mut self, tool: ToolType, auto_correct: bool) -> Option<StrokeRender> {
-        let pending = self.pending.take()?;
+        let mut pending = self.pending.take()?;
         match tool {
             ToolType::Eraser => {
                 let radius = pending.brush.width.max(4.0) * 0.5;
@@ -662,7 +753,10 @@ impl Engine {
             }
             ToolType::StickyNote => None,
             _ => {
-                let mut stroke = self.build_stroke(&pending, tool, auto_correct)?;
+                let mut stroke = match pending.held.take() {
+                    Some((held, _)) => held,
+                    None => self.build_stroke(&pending, tool, auto_correct)?,
+                };
                 let key = self.alloc_key();
                 stroke.id = encode_id(ItemKind::Stroke, key);
                 let render = stroke.render();
@@ -1226,6 +1320,8 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::shape_detector::DWELL_MS;
+    use crate::geometry::RenderKind;
 
     fn draw_line(engine: &mut Engine, x0: f32, y0: f32, x1: f32, y1: f32) -> StrokeRender {
         engine.begin_stroke(
@@ -1249,6 +1345,148 @@ mod tests {
 
     fn notebook() -> Engine {
         Engine::with_kind(DocumentKind::Notebook, PaperStyle::Dictando)
+    }
+
+    // ------------------------------------------------------------------ draw and hold
+
+    const PEN: Brush = Brush {
+        color: 0xFF000000,
+        width: 3.0,
+        opacity: 1.0,
+    };
+
+    /// Draws a circle of radius 80 at 1 unit / ms (100 % zoom) with timestamps from 0, and
+    /// returns the time of its last sample and when a hold there would be due.
+    fn draw_circle_live(e: &mut Engine) -> (f64, Option<f64>) {
+        e.begin_stroke(ToolType::Pen, PEN);
+        let mut due = None;
+        let mut t = 0.0;
+        for i in 0..=125 {
+            let a = std::f32::consts::TAU * i as f32 / 125.0;
+            t = i as f64 * 4.0;
+            let p = StrokePoint::new(300.0 + 80.0 * a.cos(), 300.0 + 80.0 * a.sin(), 0.5);
+            due = e.add_timed_point(p, t, 1.0);
+        }
+        (t, due)
+    }
+
+    /// Keeps the pen at (380, 300), trembling a little, until `until` (ms).
+    fn hold_pen(e: &mut Engine, mut t: f64, until: f64) -> (f64, Option<f64>) {
+        let mut due = None;
+        let mut i = 0;
+        while t < until {
+            t += 4.0;
+            let wobble = if i % 2 == 0 { 0.8 } else { -0.8 };
+            due = e.add_timed_point(StrokePoint::new(380.0 + wobble, 300.0, 0.5), t, 1.0);
+            i += 1;
+        }
+        (t, due)
+    }
+
+    fn only_stroke(e: &Engine) -> &Stroke {
+        assert_eq!(e.strokes.len(), 1);
+        e.strokes.values().next().unwrap()
+    }
+
+    #[test]
+    fn holding_the_pen_snaps_the_stroke_before_it_is_lifted() {
+        let mut e = notebook();
+        let (end, due) = draw_circle_live(&mut e);
+        let due = due.expect("a hold can begin");
+        assert!(
+            due >= end + DWELL_MS - 8.0 && due <= end + DWELL_MS,
+            "{due}"
+        );
+        let (t, _) = hold_pen(&mut e, end, end + 120.0);
+        assert!(e.snap_held_stroke(t).is_none(), "not held long enough yet");
+        assert_eq!(
+            e.preview().unwrap().kind,
+            RenderKind::FilledOutline,
+            "still ink"
+        );
+
+        let (t, still_due) = hold_pen(&mut e, t, due);
+        assert_eq!(still_due, Some(due), "the tremor didn't restart the hold");
+        let snapped = e
+            .snap_held_stroke(t)
+            .expect("snapped while the pen is down");
+        assert_eq!(snapped.id, "preview");
+        assert_eq!(snapped.kind, RenderKind::ClosedPolygon);
+        // The live preview is the clean shape now, and keeps being so while the pen rests.
+        let (t, due_again) = hold_pen(&mut e, t, t + 100.0);
+        assert_eq!(due_again, None, "nothing more to try");
+        assert_eq!(e.preview().unwrap().geometry, snapped.geometry);
+        assert!(e.snap_held_stroke(t + 500.0).is_none(), "snapped once");
+
+        // Lifting commits the shape, auto-correct or not; one undo step.
+        let committed = e.finish_stroke(ToolType::Pen, false).unwrap();
+        assert_eq!(committed.geometry, snapped.geometry);
+        assert_eq!(only_stroke(&e).shape, ShapeKind::Ellipse);
+        assert!(e.undo().is_some());
+        assert!(e.strokes.is_empty());
+    }
+
+    #[test]
+    fn moving_on_after_a_hold_goes_back_to_ink() {
+        let mut e = notebook();
+        let (end, due) = draw_circle_live(&mut e);
+        let (t, _) = hold_pen(&mut e, end, due.unwrap());
+        assert!(e.snap_held_stroke(t).is_some());
+        // A small slip while lifting keeps the snap…
+        e.add_timed_point(StrokePoint::new(386.0, 304.0, 0.5), t + 4.0, 1.0);
+        assert_eq!(e.preview().unwrap().kind, RenderKind::ClosedPolygon);
+        // …drawing on drops it, and a new hold could begin.
+        let mut next = None;
+        for i in 1..=30 {
+            let p = StrokePoint::new(386.0 + 3.0 * i as f32, 304.0 + 2.0 * i as f32, 0.5);
+            next = e.add_timed_point(p, t + 4.0 + 4.0 * i as f64, 1.0);
+        }
+        assert!(next.is_some());
+        assert_eq!(e.preview().unwrap().kind, RenderKind::FilledOutline);
+        e.finish_stroke(ToolType::Pen, false).unwrap();
+        assert_eq!(only_stroke(&e).shape, ShapeKind::Freehand);
+    }
+
+    #[test]
+    fn a_hold_on_a_scribble_tries_once_and_keeps_the_ink() {
+        let mut e = notebook();
+        e.begin_stroke(ToolType::Pen, PEN);
+        let mut t = 0.0;
+        for i in 0..80 {
+            t = i as f64 * 4.0;
+            let p = StrokePoint::new(
+                100.0 + 3.0 * i as f32,
+                200.0 + 25.0 * (i as f32 * 0.4).sin(),
+                0.5,
+            );
+            e.add_timed_point(p, t, 1.0);
+        }
+        let held = t + DWELL_MS;
+        assert!(e.snap_held_stroke(held).is_none());
+        // Same hold: not tried again (no timer either).
+        assert_eq!(
+            e.add_timed_point(StrokePoint::new(337.0, 200.0, 0.5), held + 4.0, 1.0),
+            None
+        );
+        e.finish_stroke(ToolType::Pen, false).unwrap();
+        assert_eq!(only_stroke(&e).shape, ShapeKind::Freehand);
+    }
+
+    #[test]
+    fn untimed_input_and_other_tools_never_snap_on_hold() {
+        let mut e = notebook();
+        // Samples without timestamps (tests, imports) leave the hold detector alone.
+        e.begin_stroke(ToolType::Pen, PEN);
+        e.add_point(StrokePoint::new(10.0, 10.0, 0.5));
+        assert!(e.snap_held_stroke(1e9).is_none());
+        e.cancel_stroke();
+        // The eraser is no ink.
+        e.begin_stroke(ToolType::Eraser, PEN);
+        assert_eq!(
+            e.add_timed_point(StrokePoint::new(10.0, 10.0, 0.5), 0.0, 1.0),
+            None
+        );
+        assert!(e.snap_held_stroke(1e9).is_none());
     }
 
     #[test]

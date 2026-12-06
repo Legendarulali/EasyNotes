@@ -41,7 +41,10 @@ enum ShapeClass {
   square,
   trapezoid,
 
-  /// Any other clean four-sided polygon (parallelogram, kite, …).
+  /// Both pairs of opposite sides parallel, corners clearly away from 90°.
+  parallelogram,
+
+  /// Any other clean four-sided polygon (kite, irregular quadrilateral, …).
   quadrilateral,
   pentagon,
   hexagon,

@@ -176,6 +176,8 @@ class EditorAppBar extends StatelessWidget {
               onExport();
             case _MoreAction.split:
               _toggleSplit();
+            case _MoreAction.holdToSnap:
+              controller.setHoldToSnap(!controller.holdToSnap);
             case _MoreAction.pageGuides:
               controller.setShowPageGuides(!controller.showPageGuides);
             case _MoreAction.clear:
@@ -222,6 +224,11 @@ class EditorAppBar extends StatelessWidget {
                 contentPadding: EdgeInsets.zero,
               ),
             ),
+          CheckedPopupMenuItem<Object>(
+            value: _MoreAction.holdToSnap,
+            checked: controller.holdToSnap,
+            child: const Text('Draw and hold to snap shapes'),
+          ),
           if (controller.isOpen && !controller.isPaged)
             CheckedPopupMenuItem<Object>(
               value: _MoreAction.pageGuides,
@@ -244,7 +251,7 @@ class EditorAppBar extends StatelessWidget {
 }
 
 /// Entries of the editor's "More" menu (besides the paper styles on phones).
-enum _MoreAction { paste, export, split, pageGuides, clear }
+enum _MoreAction { paste, export, split, holdToSnap, pageGuides, clear }
 
 /// The open notebooks as a horizontal strip of tabs: tap one to show it (in the focused
 /// pane of a split screen), × (or a middle click) to close it, `+` to open another

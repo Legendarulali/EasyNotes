@@ -141,14 +141,38 @@ void addPoint({required StrokePoint point}) =>
 void addPoints({required List<StrokePoint> points}) =>
     RustLib.instance.api.crateApiStrokeApiAddPoints(points: points);
 
+/// Live pen input with "draw and hold": appends a sample taken at `time_ms` (a monotonic
+/// clock in milliseconds, the same one passed to [`snap_held_stroke`]) while the view
+/// shows `px_per_unit` logical pixels per world unit. Returns when, on that clock, the
+/// pen will have been held still long enough for [`snap_held_stroke`] if it doesn't move
+/// again (`None`: nothing to try). Moving the pen on after a snap drops the snap.
+double? addTimedPoint({
+  required StrokePoint point,
+  required double timeMs,
+  required double pxPerUnit,
+}) => RustLib.instance.api.crateApiStrokeApiAddTimedPoint(
+  point: point,
+  timeMs: timeMs,
+  pxPerUnit: pxPerUnit,
+);
+
+/// "Draw and hold": when the pen has been held still for about a quarter of a second at
+/// `time_ms`, snaps the stroke in progress to the clean shape it looks like. Returns the
+/// shape's render (the live preview from now on, committed by [`finish_stroke`] unless
+/// the pen moves on), or `None` when the pen wasn't held long enough or the stroke is
+/// no shape.
+StrokeRender? snapHeldStroke({required double timeMs}) =>
+    RustLib.instance.api.crateApiStrokeApiSnapHeldStroke(timeMs: timeMs);
+
 /// Tessellated preview of the stroke in progress, identical to what `finish_stroke`
-/// will commit (minus shape auto-correction).
+/// will commit (minus pen-up auto-correction; a shape snapped by a hold shows as such).
 StrokeRender? currentStrokePreview() =>
     RustLib.instance.api.crateApiStrokeApiCurrentStrokePreview();
 
 /// Commits the stroke in progress. With `auto_correct`, strokes that look like a line,
-/// circle / ellipse, triangle, rectangle / square, trapezoid, 5–8-gon or five-pointed
-/// star are replaced by clean geometry immediately. Returns the committed render (or
+/// circle / ellipse, triangle, rectangle / square, trapezoid, parallelogram, 5–8-gon or
+/// five-pointed star are replaced by clean geometry immediately; a stroke a hold already
+/// snapped is committed as that shape either way. Returns the committed render (or
 /// `None`). May append pages when the stroke reaches below the last page (see
 /// [`page_count`]). One undo step.
 StrokeRender? finishStroke({

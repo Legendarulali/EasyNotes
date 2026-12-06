@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
+import '../src/editor/editor_preferences.dart';
 import '../src/editor/open_notebooks.dart';
 import '../src/rust/document/page.dart';
 import '../src/rust/document/paper.dart';
@@ -23,13 +24,16 @@ const Color _cardBorder = Color(0xFF353538);
 /// Library dashboard: folders and notebooks of the current folder, a "New" menu
 /// (Ruled / Grid notebook, Blank whiteboard, folder) and PDF import.
 class HomeScreen extends StatefulWidget {
-  const HomeScreen({super.key, required this.library, required this.sync, this.updates});
+  const HomeScreen({super.key, required this.library, required this.sync, this.updates, this.preferences});
 
   final LibraryService library;
   final SyncService sync;
 
   /// Newer releases on GitHub (a dismissible banner above the library).
   final UpdateService? updates;
+
+  /// Writing and input settings shared by every notebook (unsaved defaults when absent).
+  final EditorPreferences? preferences;
 
   @override
   State<HomeScreen> createState() => _HomeScreenState();
@@ -41,7 +45,7 @@ class _HomeScreenState extends State<HomeScreen> {
   late Directory _folder = lib.root;
 
   /// Notebooks open in editor tabs; they stay open while the library is shown.
-  late final OpenNotebooks _tabs = OpenNotebooks(library: lib, sync: widget.sync);
+  late final OpenNotebooks _tabs = OpenNotebooks(library: lib, sync: widget.sync, preferences: widget.preferences);
   bool _editorShown = false;
   List<LibraryEntry> _entries = const [];
   bool _loading = true;

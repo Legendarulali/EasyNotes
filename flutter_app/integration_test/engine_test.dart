@@ -631,6 +631,64 @@ void main() {
     await dir.delete(recursive: true);
   });
 
+  testWidgets('draw and hold: a pen held still snaps the stroke before it lifts; the More menu turns it off', (
+    tester,
+  ) async {
+    final dir = await Directory.systemTemp.createTemp('easynotes_hold');
+    final lib = LibraryService(dir);
+    final sync = SyncService(library: lib, auth: GoogleAuth.forPlatform());
+    final entry = await lib.createNotebook(dir, 'Shapes', NotebookTemplate.whiteboard);
+    final tabs = OpenNotebooks(library: lib, sync: sync);
+    final c = tabs.open(entry);
+    await tester.pumpWidget(MaterialApp(theme: buildEasyNotesTheme(), home: EditorScreen(tabs: tabs)));
+    await _until(tester, () => c.isOpen);
+    await tester.pumpAndSettle();
+    expect(c.holdToSnap, isTrue, reason: 'on by default');
+    expect(c.autoCorrect, isFalse);
+
+    // A wobbly circle; the pen then rests on its end without lifting.
+    final circle = [
+      for (var i = 0; i <= 72; i++)
+        Offset(
+          300 + (80 + math.sin(i * 1.3) * 2) * math.cos(i / 72 * 2 * math.pi),
+          300 + (80 + math.sin(i * 1.3) * 2) * math.sin(i / 72 * 2 * math.pi),
+        ),
+    ];
+    Future<void> drawAndHold() async {
+      c.beginStroke(EditorTool.pen, circle.first, 0.5, scale: c.viewport.scale);
+      for (final p in circle.skip(1)) {
+        c.addPoint(p, 0.5);
+      }
+      expect(c.live.preview?.render.kind, RenderKind.filledOutline, reason: 'ink while the pen moves');
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 450)));
+      await tester.pump();
+    }
+
+    await drawAndHold();
+    expect(c.live.preview?.render.kind, RenderKind.closedPolygon, reason: 'snapped while still held');
+    c.finishStroke(EditorTool.pen);
+    expect(c.scene.strokes.single.render.kind, RenderKind.closedPolygon, reason: 'lifting keeps the shape');
+    c.undo();
+    expect(c.scene.strokeCount, 0, reason: 'one undo step');
+
+    // Off in the More menu: the same held circle stays ink, in every notebook.
+    await tester.tap(find.byTooltip('More'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Draw and hold to snap shapes'));
+    await tester.pumpAndSettle();
+    expect(c.holdToSnap, isFalse);
+    expect(tabs.preferences.holdToSnap, isFalse);
+    await drawAndHold();
+    expect(c.live.preview?.render.kind, RenderKind.filledOutline);
+    c.finishStroke(EditorTool.pen);
+    expect(c.scene.strokes.single.render.kind, RenderKind.filledOutline);
+
+    await tester.pumpWidget(const SizedBox());
+    tabs.dispose();
+    sync.dispose();
+    await dir.delete(recursive: true);
+  });
+
   testWidgets('home and editor: tabs stay open in the library; opening another notebook adds a tab', (tester) async {
     final dir = await Directory.systemTemp.createTemp('easynotes_home_tabs');
     final lib = LibraryService(dir);

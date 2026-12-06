@@ -1,36 +1,47 @@
-//! Geometric shape recognition: the moment the pen lifts, a hand-drawn stroke that looks
-//! like a line, a circle / ellipse, a polygon or a five-pointed star is replaced by clean
-//! geometry.
+//! Geometric shape recognition: a hand-drawn stroke that looks like a line, a circle /
+//! ellipse, a polygon or a five-pointed star is replaced by clean geometry, either the
+//! moment the pen lifts (magic-wand auto-correct) or while the pen is held still at the
+//! end of the stroke ("draw and hold", see [`DwellDetector`]).
 //!
 //! The pipeline is linear in the number of input samples plus a few passes over a
 //! fixed-size resampled outline, so it runs in a few tens of microseconds inside
-//! `finish_stroke` (release build) and the snapped shape is what the very next frame shows:
+//! `finish_stroke` (release build) and the snapped shape is what the very next frame shows.
+//! It works in place on one copy of the samples: no buffer grows with the stroke beyond it.
 //!
-//! 1. **Closure gate** (O(n), first): pen-up must land close to pen-down relative to the
-//!    traced length; a short overshoot past the start is trimmed. *Open* strokes can only
-//!    become a **straight line**: the ends must be far apart, no sample may stray from the
-//!    chord by more than a small share of its length, and the path may not double back.
-//! 2. **Resample** the closed loop to [`RESAMPLE`] equidistant samples (zoom independent)
+//! 1. **Resting ends**: samples where the pen rested before moving off or while it was
+//!    held at the end (the hold's jitter, a small hook as it lifts) collapse into the end
+//!    point, so holding the pen never makes a line wiggly or a loop too long.
+//! 2. **Closure gate** (O(n)): the stroke is closed when pen-up lands within 18 % of its
+//!    bounding-box diagonal from pen-down; a short overshoot past the start is trimmed
+//!    and the gap is bridged before classification — straight across, or through the
+//!    corner where the end and start directions meet when the gap cut a corner off.
+//!    *Open* strokes can only become a **straight line**: Ramer–Douglas–Peucker must keep
+//!    nothing but the two end points (no sample strays from the chord by more than a
+//!    small share of its length), the ends must be far apart and the path may not double
+//!    back.
+//! 3. **Resample** the closed loop to [`RESAMPLE`] equidistant samples (zoom independent)
 //!    and smooth away hand jitter.
-//! 3. **Corners**: Ramer–Douglas–Peucker on the loop, then corners that are too close
-//!    together (one rounded corner) are merged and nearly flat vertices dropped.
-//! 4. **Polygon** (3–8 corners): every side must be straight — small deviation and RMS
+//! 4. **Corners**: Ramer–Douglas–Peucker on the loop; the vertex count is the polygon's
+//!    side count once corners that are too close together (one rounded corner) are
+//!    merged and nearly flat vertices dropped.
+//! 5. **Polygon** (3–8 corners): every side must be straight — small deviation and RMS
 //!    from its fitted line, and no *bow* (a side bulging consistently to one side is an
 //!    arc). With 5+ corners the loop's turning must also be concentrated at the corners,
 //!    which tells an octagon from a circle. The total turning of the sides separates
 //!    simple polygons (±360°) from a pentagram (±720°). Vertices are the intersections
 //!    of neighbouring side lines, so rounded corners come out sharp.
 //!    * 3 → triangle: equilateral when regular, otherwise the side nearest to horizontal
-//!      is levelled.
+//!      is levelled. Slivers (a cursive "l") stay ink.
 //!    * 4 → trapezoid when one pair of sides is parallel and the other clearly converges
-//!      (isosceles when the legs mirror each other); else the sharp 90° rectangle /
-//!      square (sloppy quadrilaterals are squared up); else a clean quadrilateral.
+//!      (isosceles when the legs mirror each other); a parallelogram when both pairs are
+//!      parallel and the corners clearly lean; else the sharp 90° rectangle / square
+//!      (sloppy quadrilaterals are squared up); else a clean quadrilateral.
 //!    * 5 with ±720° turning → regular five-pointed star (pentagram).
 //!    * 5–8 → clean polygon, regular when sides and angles are uniform.
-//! 5. **Ellipse**: otherwise the loop's area moments define an ellipse; the samples'
-//!    radial residual against it must be small, the traced length must match its
-//!    perimeter and no sharp corner may stick out. An aspect ratio within 15 % of 1:1
-//!    makes a circle.
+//! 6. **Ellipse**: otherwise the loop's area moments define an ellipse; the samples'
+//!    radial residual against it (the fit error) must be small, the traced length must
+//!    match its perimeter and no sharp corner may stick out. An aspect ratio within 15 %
+//!    of 1:1 makes a circle.
 //!
 //! Closed shapes keep the user's drawing direction and start at the vertex nearest to
 //! the pen-down point; rotations within [`AXIS_SNAP_DEG`] of the axes are removed.
@@ -52,20 +63,35 @@ const MIN_DIAGONAL: f32 = 24.0;
 /// Handwriting guard: closed letters ("O", "0", "D") written at text size must stay ink,
 /// so circles / ellipses need a larger bounding-box diagonal (56 units ≈ 15 mm)…
 const MIN_ELLIPSE_DIAGONAL: f32 = 56.0;
-/// …and so do polygons with 5+ corners and stars. Triangles and rectangles keep the
-/// general minimum (small boxes and bullets still snap).
+/// …and so do polygons with 5+ corners, stars, and four-sided shapes other than
+/// rectangles (a "D" written with a flat bowl is a trapezoid otherwise). Triangles,
+/// rectangles and squares keep the general minimum (small boxes and bullets still snap).
 const MIN_COMPLEX_POLYGON_DIAGONAL: f32 = 40.0;
 
+// Resting ends.
+/// Samples within this share of the bounding-box diagonal of where the pen started or
+/// stopped are the pen resting there (jitter while held, a small hook as it lifts)…
+const REST_RATIO: f32 = 0.03;
+/// …but at least / at most this far (world units).
+const REST_MIN: f32 = 2.0;
+const REST_MAX: f32 = 6.0;
+
 // Closure gate.
-/// Pen-up may land at most this share of a quarter of the traced length from pen-down.
-const CLOSURE_RATIO: f32 = 0.25;
+/// Pen-up may land at most this share of the stroke's bounding-box diagonal from pen-down.
+const CLOSURE_RATIO: f32 = 0.18;
 /// …but tiny shapes always get at least this much slack (world units).
 const CLOSURE_MIN: f32 = 6.0;
-/// The closing point is searched for in the stroke's tail only (overshoot trimming).
+/// The closing point is searched for in the last 40 % of the traced length only
+/// (overshoot trimming).
 const CLOSURE_SEARCH_FROM: f32 = 0.6;
 /// Longest overshoot past the closing point that is silently dropped (share of a quarter
 /// of the traced length).
 const MAX_OVERSHOOT: f32 = 0.35;
+/// A gap is bridged through the corner it cut off when the stroke's end and start
+/// directions (measured over this share of the loop) turn by at least
+/// [`BRIDGE_MIN_TURN_DEG`] and meet within 1.5 gap lengths; a straight chord otherwise.
+const BRIDGE_TANGENT: f32 = 0.06;
+const BRIDGE_MIN_TURN_DEG: f32 = 40.0;
 
 // Straight lines (open strokes).
 /// Shorter strokes stay ink (letters such as "l" or "1" are not lines). 48 units ≈ 13 mm.
@@ -112,6 +138,8 @@ const EDGE_SLACK: f32 = 0.8;
 /// [`Side::straight_beside`]): separates polygons, even with slightly bowed sides, from
 /// curves that RDP cut into short pieces.
 const CORNER_OVER_BOW: f32 = 20.0;
+/// The same, with 5+ corners, for the bend measured corner to corner (an arc: 12).
+const CORNER_OVER_SPAN_BOW: f32 = 15.0;
 
 // Rectangles.
 /// Accepted rectangle corners: 90° ± this.
@@ -119,9 +147,16 @@ const MAX_CORNER_ERROR_DEG: f32 = 28.0;
 /// Rectangles whose short / long side ratio exceeds this become squares.
 const SQUARE_RATIO: f32 = 0.92;
 
-// Trapezoids.
-/// The parallel pair may differ by at most this angle.
+// Triangles.
+/// Smaller corners make a sliver (a cursive "l" loop), not a triangle.
+const MIN_TRIANGLE_ANGLE_DEG: f32 = 15.0;
+
+// Trapezoids and parallelograms.
+/// A parallel pair may differ by at most this angle.
 const PARALLEL_TOL_DEG: f32 = 10.0;
+/// Both pairs parallel and the corners at least this far from 90°: a parallelogram (a
+/// rectangle drawn a little skewed is squared up instead).
+const PARALLELOGRAM_MIN_SKEW_DEG: f32 = 14.0;
 /// The legs must converge by at least this angle (sloppy rectangles stay rectangles).
 const TRAPEZOID_MIN_CONVERGENCE_DEG: f32 = 18.0;
 /// The shorter parallel side must be at most this share of the longer one.
@@ -163,6 +198,18 @@ const ELLIPSE_MAX_VERTICES: usize = 128;
 const MIN_PATH_RATIO: f32 = 0.75;
 const MAX_PATH_RATIO: f32 = 1.5;
 
+// Draw and hold.
+/// Holding the pen still this long (milliseconds) at the end of a stroke snaps it.
+pub const DWELL_MS: f64 = 240.0;
+/// "Still": since the hold began, the pen's mean velocity stays under this (logical pixels
+/// per millisecond, i.e. 40 px/s), measured over at most [`DWELL_MS`]…
+const DWELL_MAX_SPEED: f32 = 0.04;
+/// …give or take this much hand jitter (logical pixels).
+const DWELL_JITTER_PX: f32 = 4.0;
+/// Once snapped, moving the pen this far (logical pixels) from where it was held drops the
+/// snap and the stroke goes on as ink.
+pub const DWELL_RELEASE_PX: f32 = 12.0;
+
 /// What a stroke was recognised as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShapeClass {
@@ -173,7 +220,9 @@ pub enum ShapeClass {
     Rectangle,
     Square,
     Trapezoid,
-    /// Any other clean four-sided polygon (parallelogram, kite, …).
+    /// Both pairs of opposite sides parallel, corners clearly away from 90°.
+    Parallelogram,
+    /// Any other clean four-sided polygon (kite, irregular quadrilateral, …).
     Quadrilateral,
     Pentagon,
     Hexagon,
@@ -221,14 +270,25 @@ pub fn detect_shape(points: &[StrokePoint]) -> Option<DetectedShape> {
     if points.len() < MIN_POINTS {
         return None;
     }
-    let pts: Vec<Vec2> = points.iter().map(StrokePoint::pos).collect();
+    // The one working copy, with room for the vertex that may bridge the loop's gap.
+    let mut pts: Vec<Vec2> = Vec::with_capacity(points.len() + 1);
+    pts.extend(points.iter().map(StrokePoint::pos));
     let (lo, hi) = bounds(&pts);
     let diagonal = (hi - lo).length();
     if !diagonal.is_finite() || diagonal < MIN_DIAGONAL {
         return None;
     }
-    let (kind, outline) = match close_loop(&pts) {
-        Some(closed) => recognize_closed(&pts, &closed)?,
+    let mut pts = without_resting_ends(pts, (REST_RATIO * diagonal).clamp(REST_MIN, REST_MAX));
+    if pts.len() < 3 {
+        return None;
+    }
+    let (kind, outline) = match close_loop(&pts, diagonal) {
+        Some(closed) => {
+            // The loop: overshoot dropped, the gap bridged (resampling closes it).
+            pts.truncate(closed.end + 1);
+            pts.extend(closed.bridge);
+            recognize_closed(&pts, closed.perimeter)?
+        }
         None => (ShapeClass::Line, fit_line(&pts)?),
     };
     let pressure = points.iter().map(|p| p.pressure).sum::<f32>() / points.len() as f32;
@@ -242,16 +302,42 @@ pub fn detect_shape(points: &[StrokePoint]) -> Option<DetectedShape> {
     Some(DetectedShape { kind, points: out })
 }
 
+// ------------------------------------------------------------------------- resting ends
+
+/// Collapses the samples within `radius` of the first point at the start of the stroke,
+/// and those within `radius` of the last point at its end, onto those points: where the
+/// pen rested (and jittered) before moving off, or was held at the end before lifting
+/// (with the small hook lifting often adds). In place: the buffer only shrinks.
+fn without_resting_ends(mut pts: Vec<Vec2>, radius: f32) -> Vec<Vec2> {
+    let n = pts.len();
+    let (first, last) = (pts[0], pts[n - 1]);
+    let Some(head) = pts.iter().position(|p| p.distance(first) > radius) else {
+        return pts;
+    };
+    let Some(tail) = pts.iter().rposition(|p| p.distance(last) > radius) else {
+        return pts;
+    };
+    if head > tail {
+        return pts;
+    }
+    // Keep the first point, pts[head..=tail] and the last point.
+    pts.drain(tail + 1..n - 1);
+    pts.drain(1..head);
+    pts
+}
+
 // ------------------------------------------------------------------------- lines
 
+/// The straight line for an open stroke: Ramer–Douglas–Peucker at a tolerance of
+/// [`LINE_MAX_DEVIATION`] of the chord must reduce it to its two end points, i.e. no
+/// sample may stray farther than that from the chord.
 fn fit_line(pts: &[Vec2]) -> Option<Vec<Vec2>> {
     let (a, b) = (pts[0], *pts.last()?);
     let chord = a.distance(b);
     if chord < MIN_LINE_LENGTH {
         return None;
     }
-    let traced: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
-    if traced > LINE_MAX_PATH_RATIO * chord {
+    if path_length(pts) > LINE_MAX_PATH_RATIO * chord {
         return None;
     }
     let dir = (b - a) * (1.0 / chord);
@@ -284,30 +370,66 @@ fn fit_line(pts: &[Vec2]) -> Option<Vec<Vec2>> {
 struct ClosedLoop {
     /// Index of the sample that closes the loop (overshoot after it is dropped).
     end: usize,
-    /// Traced length of the loop including the closing gap.
+    /// Vertex the gap is bridged through when it cut a corner off (`None`: straight).
+    bridge: Option<Vec2>,
+    /// Traced length of the loop including the bridged gap.
     perimeter: f32,
 }
 
-/// The pen-down / pen-up proximity test. Finds the tail sample closest to the start point
-/// (so an overshoot past the start is tolerated) and checks the remaining gap.
-fn close_loop(pts: &[Vec2]) -> Option<ClosedLoop> {
+/// The pen-down / pen-up proximity test: the sample in the stroke's tail closest to the
+/// start point (so an overshoot past the start is tolerated) must be within
+/// [`CLOSURE_RATIO`] of the stroke's bounding-box `diagonal`.
+fn close_loop(pts: &[Vec2], diagonal: f32) -> Option<ClosedLoop> {
     let n = pts.len();
     let start = pts[0];
-    let from = ((n as f32 * CLOSURE_SEARCH_FROM) as usize).clamp(1, n - 1);
+    let total = path_length(pts);
+    let mut from = n - 1;
+    let mut along = 0.0;
+    for i in 1..n {
+        along += pts[i - 1].distance(pts[i]);
+        if along >= CLOSURE_SEARCH_FROM * total {
+            from = i;
+            break;
+        }
+    }
     let (end, gap) = (from..n)
         .map(|i| (i, pts[i].distance(start)))
         .min_by(|a, b| a.1.total_cmp(&b.1))?;
-    let traced: f32 = pts[..=end].windows(2).map(|w| w[0].distance(w[1])).sum();
-    let perimeter = traced + gap;
-    let quarter = perimeter / 4.0;
-    if gap > (CLOSURE_RATIO * quarter).max(CLOSURE_MIN) {
+    if gap > (CLOSURE_RATIO * diagonal).max(CLOSURE_MIN) {
         return None;
     }
-    let overshoot: f32 = pts[end..].windows(2).map(|w| w[0].distance(w[1])).sum();
-    if overshoot > MAX_OVERSHOOT * quarter {
+    let traced = path_length(&pts[..=end]);
+    if path_length(&pts[end..]) > MAX_OVERSHOOT * (traced + gap) / 4.0 {
         return None;
     }
-    Some(ClosedLoop { end, perimeter })
+    let bridge = bridge_vertex(&pts[..=end], traced, gap);
+    let closing = bridge.map_or(gap, |x| pts[end].distance(x) + x.distance(start));
+    Some(ClosedLoop {
+        end,
+        bridge,
+        perimeter: traced + closing,
+    })
+}
+
+/// Where the directions of the loop's last and first stretches meet, when the gap
+/// between them cut a corner off (a rectangle started near a corner and stopped before
+/// reaching it). `None` when they run on in about the same direction (the gap is part of
+/// a side or of a curve) or meet far away.
+fn bridge_vertex(lp: &[Vec2], traced: f32, gap: f32) -> Option<Vec2> {
+    let n = lp.len();
+    if gap <= CLOSURE_MIN || n < 4 {
+        return None;
+    }
+    let reach = (BRIDGE_TANGENT * traced).max(gap);
+    let (start, end) = (lp[0], lp[n - 1]);
+    let end_dir = (end - point_along(lp.iter().rev(), reach)).normalized();
+    let start_dir = (point_along(lp.iter(), reach) - start).normalized();
+    if signed_turn(end_dir, start_dir).abs() < BRIDGE_MIN_TURN_DEG.to_radians() {
+        return None;
+    }
+    let x = line_intersection(end, end_dir, start, start_dir)?;
+    let (forward, back) = ((x - end).dot(end_dir), (start - x).dot(start_dir));
+    (forward > 0.0 && back > 0.0 && forward.max(back) <= 1.5 * gap).then_some(x)
 }
 
 /// `k` points equally spaced along the closed polyline `pts` (closing segment included).
@@ -385,20 +507,28 @@ struct Drawn {
     perimeter: f32,
 }
 
-fn recognize_closed(pts: &[Vec2], closed: &ClosedLoop) -> Option<(ShapeClass, Vec<Vec2>)> {
-    let outline = &pts[..=closed.end];
-    let q = loop_samples(outline, closed.perimeter);
+/// `outline`: the closed loop (its last point is joined back to the first), `perimeter`
+/// its length including that closing stretch.
+fn recognize_closed(outline: &[Vec2], perimeter: f32) -> Option<(ShapeClass, Vec<Vec2>)> {
+    let q = loop_samples(outline, perimeter);
     let drawn = Drawn {
-        pen_down: pts[0],
+        pen_down: outline[0],
         sign: polygon_area(outline).signum(),
-        perimeter: closed.perimeter,
+        perimeter,
     };
     let (lo, hi) = bounds(&q);
     let diagonal = (hi - lo).length();
     let corners = find_corners(&q, RDP_EPSILON * diagonal);
     if (3..=MAX_POLYGON_SIDES).contains(&corners.len()) {
         if let Some((kind, outline)) = fit_polygon(&q, &corners, &drawn) {
-            let complex = outline.len() >= 5 || kind == ShapeClass::Star;
+            let complex = outline.len() >= 5
+                || matches!(
+                    kind,
+                    ShapeClass::Star
+                        | ShapeClass::Trapezoid
+                        | ShapeClass::Parallelogram
+                        | ShapeClass::Quadrilateral
+                );
             if !complex || diagonal >= MIN_COMPLEX_POLYGON_DIAGONAL {
                 return Some((kind, outline));
             }
@@ -540,14 +670,26 @@ struct Side {
     /// Mean signed distance of the samples from their chord (world units, unsigned).
     bow: f32,
     chord: f32,
+    /// The same over the whole side, corner to corner.
+    span_bow: f32,
+    span_chord: f32,
 }
 
 impl Side {
     /// Whether this side is straight enough next to a corner turning by `turn` (radians):
     /// an arc turning about `12 · bow / chord`, a corner must turn [`CORNER_OVER_BOW`]
-    /// times more than its sides bend.
-    fn straight_beside(&self, turn: f32) -> bool {
-        self.bow <= (turn.abs() / CORNER_OVER_BOW * self.chord).max(0.25 * EDGE_SLACK)
+    /// times more than its sides bend away from the corners.
+    ///
+    /// With `many` (5+ corners), also corner to corner, by [`CORNER_OVER_SPAN_BOW`]: an arc
+    /// cut into short pieces (the bowl of a handwritten "D" read as a hexagon) bends there
+    /// about as much as its "corners" turn, a straight side with rounded corners clearly
+    /// less. Fewer, longer arc pieces already fail the absolute bow limit.
+    fn straight_beside(&self, turn: f32, many: bool) -> bool {
+        let fits = |bow: f32, chord: f32, factor: f32| {
+            bow <= (turn.abs() / factor * chord).max(0.25 * EDGE_SLACK)
+        };
+        fits(self.bow, self.chord, CORNER_OVER_BOW)
+            && (!many || fits(self.span_bow, self.span_chord, CORNER_OVER_SPAN_BOW))
     }
 }
 
@@ -598,12 +740,25 @@ fn fit_side(q: &[Vec2], a: usize, b: usize) -> Option<Side> {
     {
         return None;
     }
+    let (c0, c1) = (q[a], q[b]);
+    let span_chord = c0.distance(c1);
+    let span_bow = if span_chord > f32::EPSILON {
+        let n = (c1 - c0).perp() * (1.0 / span_chord);
+        (0..=span)
+            .map(|d| (q[(a + d) % k] - c0).dot(n))
+            .sum::<f32>()
+            / (span + 1) as f32
+    } else {
+        f32::INFINITY
+    };
     Some(Side {
         dir,
         centroid,
         length,
         bow: bow.abs(),
         chord,
+        span_bow: span_bow.abs(),
+        span_chord,
     })
 }
 
@@ -624,8 +779,8 @@ fn fit_polygon(q: &[Vec2], corners: &[usize], drawn: &Drawn) -> Option<(ShapeCla
                 let (before, after) = (&sides[(i + n - 1) % n], &sides[i]);
                 let turn = signed_turn(before.dir, after.dir);
                 let sharp = turn.abs() >= MIN_TURN_DEG.to_radians()
-                    && before.straight_beside(turn)
-                    && after.straight_beside(turn);
+                    && before.straight_beside(turn, n >= 5)
+                    && after.straight_beside(turn, n >= 5);
                 (i, turn.abs(), sharp)
             })
             .filter(|&(_, _, sharp)| !sharp)
@@ -661,7 +816,7 @@ fn fit_polygon(q: &[Vec2], corners: &[usize], drawn: &Drawn) -> Option<(ShapeCla
         (ShapeClass::Star, fit_star(&verts)?)
     } else if winding.abs() == 1 && is_simple(&verts) {
         match n {
-            3 => (ShapeClass::Triangle, fit_triangle(verts)),
+            3 => (ShapeClass::Triangle, fit_triangle(verts)?),
             4 => fit_quadrilateral(&sides, verts)?,
             _ => {
                 let regular = if convex {
@@ -696,9 +851,16 @@ fn corner_points(q: &[Vec2], corners: &[usize], sides: &[Side]) -> Vec<Vec2> {
         .collect()
 }
 
-fn fit_triangle(verts: Vec<Vec2>) -> Vec<Vec2> {
+/// The clean triangle, `None` for a sliver (any corner under [`MIN_TRIANGLE_ANGLE_DEG`]).
+fn fit_triangle(verts: Vec<Vec2>) -> Option<Vec<Vec2>> {
+    let sharpest = (0..3)
+        .map(|i| signed_turn(verts[i] - verts[(i + 2) % 3], verts[(i + 1) % 3] - verts[i]).abs())
+        .fold(0.0f32, f32::max);
+    if PI - sharpest < MIN_TRIANGLE_ANGLE_DEG.to_radians() {
+        return None;
+    }
     if let Some(regular) = regularize(&verts, EQUILATERAL_SIDE_CV, EQUILATERAL_ANGLE_TOL_DEG) {
-        return regular;
+        return Some(regular);
     }
     // Level the side closest to horizontal (the base) when it is nearly horizontal.
     let mut v = verts;
@@ -712,17 +874,52 @@ fn fit_triangle(verts: Vec<Vec2>) -> Vec<Vec2> {
         v[i].y = y;
         v[j].y = y;
     }
-    v
+    Some(v)
 }
 
 fn fit_quadrilateral(sides: &[Side], verts: Vec<Vec2>) -> Option<(ShapeClass, Vec<Vec2>)> {
     if let Some(trapezoid) = fit_trapezoid(sides, &verts) {
         return Some((ShapeClass::Trapezoid, trapezoid));
     }
+    if let Some(parallelogram) = fit_parallelogram(sides) {
+        return Some((ShapeClass::Parallelogram, parallelogram));
+    }
     if let Some(rectangle) = square_up(sides) {
         return Some(rectangle);
     }
     Some((ShapeClass::Quadrilateral, verts))
+}
+
+/// Both pairs of opposite sides parallel and the corners leaning clearly: each pair gets
+/// its mean direction (snapped to the axes when close), each side stays on its samples'
+/// centroid, and the vertices are where neighbouring sides meet, so opposite sides come
+/// out exactly parallel and of equal length.
+fn fit_parallelogram(sides: &[Side]) -> Option<Vec<Vec2>> {
+    if line_angle_deg(sides[0].dir, sides[2].dir) > PARALLEL_TOL_DEG
+        || line_angle_deg(sides[1].dir, sides[3].dir) > PARALLEL_TOL_DEG
+    {
+        return None;
+    }
+    let dirs = [
+        Vec2::from_angle(snap_to_axes(
+            mean_line_angle(&[sides[0], sides[2]]),
+            AXIS_SNAP_DEG,
+        )),
+        Vec2::from_angle(snap_to_axes(
+            mean_line_angle(&[sides[1], sides[3]]),
+            AXIS_SNAP_DEG,
+        )),
+    ];
+    if 90.0 - line_angle_deg(dirs[0], dirs[1]) < PARALLELOGRAM_MIN_SKEW_DEG {
+        return None;
+    }
+    // Vertex i joins side i - 1 to side i.
+    (0..4)
+        .map(|i| {
+            let (a, b) = (&sides[(i + 3) % 4], &sides[i]);
+            line_intersection(a.centroid, dirs[(i + 1) % 2], b.centroid, dirs[i % 2])
+        })
+        .collect()
 }
 
 /// One pair of opposite sides parallel, the other clearly converging.
@@ -1079,7 +1276,125 @@ fn fit_ellipse(q: &[Vec2], drawn: &Drawn) -> Option<(ShapeClass, Vec<Vec2>)> {
     Some((class, outline))
 }
 
+// ------------------------------------------------------------------------- draw and hold
+
+/// Velocity-based dwell detection for "draw and hold": tells when the pen, still down at
+/// the end of a stroke, has been held still for [`DWELL_MS`].
+///
+/// "Still" is measured as a velocity, not as "no movement": since the hold began, the
+/// pen's mean velocity must stay under 40 px/s (in screen pixels, so zoom doesn't matter),
+/// give or take [`DWELL_JITTER_PX`] of hand jitter. A sample that moves faster than that
+/// starts the hold over from itself. So the hold starts the moment the pen has slowed
+/// down, a trembling hand doesn't keep restarting it, and slowly drawing on never
+/// counts as holding.
+///
+/// A fixed handful of numbers, updated in O(1) per sample: no history is kept. A pen that
+/// stops sending samples is standing still, so [`is_held`](Self::is_held) also answers
+/// for moments after the last sample (the caller's timer, see [`due_ms`](Self::due_ms)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DwellDetector {
+    /// Where and when (ms) the current hold began.
+    anchor: Vec2,
+    anchor_ms: f64,
+    /// The latest sample.
+    last: Vec2,
+    last_ms: f64,
+    started: bool,
+    /// Counts the holds that ended (the pen moved on).
+    episode: u32,
+}
+
+impl Default for DwellDetector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DwellDetector {
+    pub const fn new() -> Self {
+        Self {
+            anchor: Vec2::ZERO,
+            anchor_ms: 0.0,
+            last: Vec2::ZERO,
+            last_ms: 0.0,
+            started: false,
+            episode: 0,
+        }
+    }
+
+    /// Feeds a sample at world position `p`, taken at `t_ms` (any clock that doesn't run
+    /// backwards, in milliseconds), with the view showing `px_per_unit` screen pixels per
+    /// world unit.
+    pub fn push(&mut self, p: Vec2, t_ms: f64, px_per_unit: f32) {
+        if !(p.x.is_finite() && p.y.is_finite() && t_ms.is_finite()) {
+            return;
+        }
+        let scale = if px_per_unit.is_finite() && px_per_unit > 0.0 {
+            px_per_unit
+        } else {
+            1.0
+        };
+        let t = if self.started {
+            t_ms.max(self.last_ms)
+        } else {
+            t_ms
+        };
+        let held_for = (t - self.anchor_ms).min(DWELL_MS) as f32;
+        let allowed = DWELL_JITTER_PX + DWELL_MAX_SPEED * held_for;
+        if !self.started || self.anchor.distance(p) * scale > allowed {
+            if self.started {
+                self.episode += 1;
+            }
+            self.anchor = p;
+            self.anchor_ms = t;
+            self.started = true;
+        }
+        self.last = p;
+        self.last_ms = t;
+    }
+
+    /// When the current hold will have lasted [`DWELL_MS`] if the pen doesn't move again.
+    pub fn due_ms(&self) -> Option<f64> {
+        self.started.then_some(self.anchor_ms + DWELL_MS)
+    }
+
+    /// Whether the pen has been held still for [`DWELL_MS`] at `now_ms`.
+    pub fn is_held(&self, now_ms: f64) -> bool {
+        self.due_ms().is_some_and(|due| now_ms + 0.5 >= due)
+    }
+
+    /// Identifies the current hold: it changes whenever the pen moves on.
+    pub fn episode(&self) -> u32 {
+        self.episode
+    }
+
+    /// The latest sample's position.
+    pub fn position(&self) -> Vec2 {
+        self.last
+    }
+}
+
 // ------------------------------------------------------------------------- helpers
+
+fn path_length(pts: &[Vec2]) -> f32 {
+    pts.windows(2).map(|w| w[0].distance(w[1])).sum()
+}
+
+/// The first sample at least `reach` along the polyline (its last one if it is shorter).
+fn point_along<'a>(mut pts: impl Iterator<Item = &'a Vec2>, reach: f32) -> Vec2 {
+    let Some(&first) = pts.next() else {
+        return Vec2::ZERO;
+    };
+    let (mut prev, mut along) = (first, 0.0);
+    for &p in pts {
+        along += prev.distance(p);
+        prev = p;
+        if along >= reach {
+            break;
+        }
+    }
+    prev
+}
 
 fn bounds(pts: &[Vec2]) -> (Vec2, Vec2) {
     pts.iter().fold(
@@ -1929,6 +2244,729 @@ mod tests {
         }
         for name in ["arc", "D", "heart", "spiral"] {
             assert!(count(name, None) >= 90, "{name}: {:?}", results[name]);
+        }
+    }
+
+    // ----------------------------------------------------------------- nearly closed
+
+    /// The outline of the closed polygon `v` traced from `start` (share of its perimeter)
+    /// for `1 - short` of it: a stroke that stops before getting back to where it began.
+    fn around(v: &[Vec2], start: f32, short: f32) -> Vec<Vec2> {
+        let n = v.len();
+        let len: Vec<f32> = (0..n).map(|i| v[i].distance(v[(i + 1) % n])).collect();
+        let perimeter: f32 = len.iter().sum();
+        let point_at = |s: f32| {
+            let mut s = s.rem_euclid(perimeter);
+            for i in 0..n {
+                if s <= len[i] {
+                    return v[i].lerp(v[(i + 1) % n], s / len[i]);
+                }
+                s -= len[i];
+            }
+            v[0]
+        };
+        let (s0, s1) = (start * perimeter, (start + 1.0 - short) * perimeter);
+        let mut out = vec![point_at(s0)];
+        for lap in 0..2 {
+            let mut at = lap as f32 * perimeter;
+            for i in 0..n {
+                if at > s0 && at < s1 {
+                    out.push(v[i]);
+                }
+                at += len[i];
+            }
+        }
+        out.push(point_at(s1));
+        out
+    }
+
+    /// Distance between the stroke's ends, relative to its bounding-box diagonal.
+    fn gap_share(p: &[StrokePoint]) -> f32 {
+        let pts: Vec<Vec2> = p.iter().map(StrokePoint::pos).collect();
+        let (lo, hi) = bounds(&pts);
+        pts[0].distance(pts[pts.len() - 1]) / (hi - lo).length()
+    }
+
+    fn points(v: &[(f32, f32)]) -> Vec<Vec2> {
+        v.iter().map(|&(x, y)| Vec2::new(x, y)).collect()
+    }
+
+    #[test]
+    fn nearly_closed_shapes_snap_but_open_ones_stay_ink() {
+        let c = Vec2::new(400.0, 400.0);
+        let ellipse: Vec<Vec2> = (0..96)
+            .map(|i| {
+                let t = TAU * i as f32 / 96.0;
+                c + Vec2::new(140.0 * t.cos(), 70.0 * t.sin())
+            })
+            .collect();
+        let cases = [
+            (
+                "rectangle",
+                points(&[
+                    (100.0, 100.0),
+                    (300.0, 100.0),
+                    (300.0, 230.0),
+                    (100.0, 230.0),
+                ]),
+                ShapeClass::Rectangle,
+            ),
+            (
+                "triangle",
+                points(&[(100.0, 300.0), (280.0, 300.0), (170.0, 150.0)]),
+                ShapeClass::Triangle,
+            ),
+            (
+                "hexagon",
+                points(&regular(6, c, 100.0, 0.0)),
+                ShapeClass::Hexagon,
+            ),
+            (
+                "circle",
+                points(&regular(96, c, 100.0, 0.0)),
+                ShapeClass::Circle,
+            ),
+            ("ellipse", ellipse, ShapeClass::Ellipse),
+        ];
+        for (name, v, class) in &cases {
+            for (i, start) in [0.0f32, 0.1].into_iter().enumerate() {
+                // Stopped short by up to ~16 % of the diagonal: still the shape. Curves
+                // this open stayed ink before (the gap was measured against the length).
+                for short in [0.03f32, 0.055] {
+                    let pts = hand_path(&around(v, start, short), 3.0, 1.0, i as f32 + short);
+                    let gap = gap_share(&pts);
+                    assert!(gap < 0.18, "{name}: {gap}");
+                    let got = detect_shape(&pts).map(|s| s.kind);
+                    assert_eq!(got, Some(*class), "{name} from {start}, gap {gap:.2}");
+                }
+                // Stopped well short (a "C", a "U"): open, and not a line either.
+                for short in [0.13f32, 0.2] {
+                    let pts = hand_path(&around(v, start, short), 3.0, 1.0, i as f32 + short);
+                    let gap = gap_share(&pts);
+                    assert!(gap > 0.2, "{name}: {gap}");
+                    assert!(detect_shape(&pts).is_none(), "{name}, gap {gap:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_gap_that_cut_a_corner_off_is_bridged_through_that_corner() {
+        // Started 20 units right of the top-left corner, stopped 35 units below it: the
+        // straight chord would cut the corner off.
+        let rect = points(&[
+            (100.0, 100.0),
+            (300.0, 100.0),
+            (300.0, 230.0),
+            (100.0, 230.0),
+        ]);
+        let pts = hand_path(&around(&rect, 20.0 / 660.0, 55.0 / 660.0), 3.0, 1.0, 4.0);
+        assert!(gap_share(&pts) > 0.15);
+        let s = detect(&pts);
+        assert_eq!(s.kind, ShapeClass::Rectangle);
+        assert_axis_aligned_rectangle(&s.points);
+        let v = vertices(&s);
+        assert!(
+            v.iter().any(|p| p.distance(Vec2::new(100.0, 100.0)) < 4.0),
+            "corner restored: {v:?}"
+        );
+    }
+
+    /// Raw samples of a pen held at the end of `raw` for `n` samples, trembling by `amp`.
+    fn held(mut raw: Vec<StrokePoint>, n: usize, amp: f32) -> Vec<StrokePoint> {
+        let end = raw[raw.len() - 1];
+        raw.extend((0..n).map(|i| {
+            StrokePoint::new(
+                end.x + jitter(i + 300, amp),
+                end.y + jitter(i + 700, amp),
+                0.5,
+            )
+        }));
+        raw
+    }
+
+    #[test]
+    fn holding_the_pen_at_the_end_keeps_lines_and_loops_clean() {
+        use crate::geometry::stroke::process_input;
+        // ~300 ms held at 240 Hz, trembling by a few units.
+        let line = held(
+            trace(
+                &[Vec2::new(100.0, 100.0), Vec2::new(400.0, 130.0)],
+                60,
+                1.0,
+                Vec2::ZERO,
+            ),
+            70,
+            1.5,
+        );
+        let s = detect(&process_input(&line, 3.0));
+        assert_eq!(s.kind, ShapeClass::Line);
+        assert!(s.points[0].pos().distance(Vec2::new(100.0, 100.0)) < 4.0);
+        assert!(s.points[1].pos().distance(Vec2::new(400.0, 130.0)) < 4.0);
+
+        let circle = held(
+            hand_drawn_ellipse(Vec2::new(300.0, 300.0), 90.0, 88.0, 0.0, 0.02),
+            70,
+            1.5,
+        );
+        assert_eq!(
+            detect(&process_input(&circle, 3.0)).kind,
+            ShapeClass::Circle
+        );
+
+        let rect = held(
+            hand_drawn_rect(100.0, 100.0, 200.0, 120.0, 0.0, 1.0),
+            70,
+            1.5,
+        );
+        let s = detect(&process_input(&rect, 3.0));
+        assert_eq!(s.kind, ShapeClass::Rectangle);
+        assert_axis_aligned_rectangle(&s.points);
+    }
+
+    // ----------------------------------------------------------------- parallelograms
+
+    #[test]
+    fn detects_a_parallelogram_and_makes_its_sides_exactly_parallel() {
+        let s = detect(&closed(
+            &[
+                (100.0, 300.0),
+                (300.0, 304.0),
+                (380.0, 160.0),
+                (180.0, 156.0),
+            ],
+            30,
+            1.0,
+        ));
+        assert_eq!(s.kind, ShapeClass::Parallelogram);
+        assert_eq!(s.kind.stroke_shape(), ShapeKind::Polygon);
+        let v = vertices(&s);
+        assert_eq!(v.len(), 4);
+        let edge = |i: usize| v[(i + 1) % 4] - v[i];
+        for i in 0..2 {
+            // Opposite sides: same length, opposite direction.
+            assert!((edge(i) + edge(i + 2)).length() < 0.05, "{v:?}");
+        }
+        // The nearly horizontal pair is levelled.
+        let horizontal = (0..4).filter(|&i| edge(i).y.abs() < 1e-3).count();
+        assert_eq!(horizontal, 2, "{v:?}");
+        // Corners where the drawn sides meet.
+        for (x, y) in [(100.0, 300.0), (380.0, 160.0)] {
+            assert!(v.iter().any(|p| p.distance(Vec2::new(x, y)) < 8.0), "{v:?}");
+        }
+
+        // A rectangle drawn with both sides leaning a little is squared up instead.
+        let s = detect(&closed(
+            &[
+                (100.0, 100.0),
+                (300.0, 100.0),
+                (312.0, 230.0),
+                (112.0, 230.0),
+            ],
+            30,
+            1.0,
+        ));
+        assert_eq!(s.kind, ShapeClass::Rectangle);
+    }
+
+    // ----------------------------------------------------------------- handwriting
+
+    /// Catmull–Rom curve through `ctrl`.
+    fn spline(ctrl: &[Vec2], per_segment: usize) -> Vec<Vec2> {
+        let n = ctrl.len();
+        let at = |i: isize| ctrl[i.clamp(0, n as isize - 1) as usize];
+        let mut out = Vec::new();
+        for i in 0..n as isize - 1 {
+            let (p0, p1, p2, p3) = (at(i - 1), at(i), at(i + 1), at(i + 2));
+            for k in 0..per_segment {
+                let t = k as f32 / per_segment as f32;
+                let (t2, t3) = (t * t, t * t * t);
+                out.push(
+                    (p1 * 2.0
+                        + (p2 - p0) * t
+                        + (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2
+                        + (p1 * 3.0 - p0 - p2 * 3.0 + p3) * t3)
+                        * 0.5,
+                );
+            }
+        }
+        out.push(ctrl[n - 1]);
+        out
+    }
+
+    /// Half an ellipse from `from` to `to`, bulging `depth` to the right of the way.
+    fn bowl(from: Vec2, to: Vec2, depth: f32) -> Vec<Vec2> {
+        let (mid, half) = ((from + to) * 0.5, (to - from) * 0.5);
+        let out = half.perp() * (-depth / half.length());
+        (0..=32)
+            .map(|i| {
+                let t = PI * i as f32 / 32.0;
+                mid - half * t.cos() + out * t.sin()
+            })
+            .collect()
+    }
+
+    /// One-stroke letters and words in a unit box (height 1, y down).
+    fn handwriting() -> Vec<(&'static str, Vec<Vec2>)> {
+        let curve = |c: &[(f32, f32)]| spline(&points(c), 12);
+        let with = |mut a: Vec<Vec2>, b: Vec<Vec2>| {
+            a.extend(b);
+            a
+        };
+        let p = Vec2::new;
+        vec![
+            (
+                "cursive l",
+                curve(&[
+                    (0.0, 1.0),
+                    (0.25, 0.55),
+                    (0.38, 0.12),
+                    (0.3, 0.0),
+                    (0.2, 0.1),
+                    (0.2, 0.55),
+                    (0.22, 1.0),
+                    (0.45, 0.85),
+                ]),
+            ),
+            (
+                "cursive l, short exit",
+                curve(&[
+                    (0.1, 1.0),
+                    (0.3, 0.5),
+                    (0.36, 0.08),
+                    (0.28, 0.0),
+                    (0.2, 0.12),
+                    (0.2, 0.6),
+                    (0.2, 1.0),
+                    (0.26, 0.97),
+                ]),
+            ),
+            (
+                "a",
+                curve(&[
+                    (0.55, 0.45),
+                    (0.3, 0.4),
+                    (0.1, 0.65),
+                    (0.2, 0.95),
+                    (0.45, 0.9),
+                    (0.55, 0.5),
+                    (0.55, 0.95),
+                    (0.7, 1.0),
+                ]),
+            ),
+            (
+                "d",
+                curve(&[
+                    (0.5, 0.45),
+                    (0.25, 0.35),
+                    (0.05, 0.65),
+                    (0.2, 0.98),
+                    (0.5, 0.85),
+                    (0.55, 0.0),
+                    (0.55, 1.0),
+                    (0.7, 0.95),
+                ]),
+            ),
+            (
+                "e",
+                curve(&[
+                    (0.0, 0.6),
+                    (0.55, 0.55),
+                    (0.5, 0.25),
+                    (0.25, 0.2),
+                    (0.05, 0.55),
+                    (0.2, 0.95),
+                    (0.6, 0.9),
+                ]),
+            ),
+            (
+                "g",
+                curve(&[
+                    (0.55, 0.1),
+                    (0.3, 0.0),
+                    (0.1, 0.25),
+                    (0.3, 0.45),
+                    (0.55, 0.3),
+                    (0.55, 0.0),
+                    (0.55, 0.9),
+                    (0.3, 1.2),
+                    (0.05, 1.0),
+                ]),
+            ),
+            (
+                "q",
+                curve(&[
+                    (0.5, 0.1),
+                    (0.25, 0.0),
+                    (0.05, 0.25),
+                    (0.2, 0.5),
+                    (0.5, 0.4),
+                    (0.5, 0.05),
+                    (0.5, 1.3),
+                    (0.65, 1.15),
+                ]),
+            ),
+            (
+                "alpha",
+                curve(&[
+                    (0.7, 0.2),
+                    (0.5, 0.8),
+                    (0.2, 0.95),
+                    (0.05, 0.6),
+                    (0.25, 0.3),
+                    (0.5, 0.5),
+                    (0.75, 0.95),
+                ]),
+            ),
+            (
+                "2",
+                curve(&[
+                    (0.1, 0.25),
+                    (0.35, 0.0),
+                    (0.6, 0.2),
+                    (0.5, 0.5),
+                    (0.1, 1.0),
+                    (0.7, 1.0),
+                ]),
+            ),
+            (
+                "3",
+                curve(&[
+                    (0.1, 0.1),
+                    (0.4, 0.0),
+                    (0.6, 0.2),
+                    (0.3, 0.45),
+                    (0.65, 0.65),
+                    (0.45, 1.0),
+                    (0.05, 0.9),
+                ]),
+            ),
+            (
+                "6",
+                curve(&[
+                    (0.6, 0.0),
+                    (0.3, 0.2),
+                    (0.1, 0.6),
+                    (0.25, 0.98),
+                    (0.55, 0.9),
+                    (0.6, 0.65),
+                    (0.35, 0.55),
+                    (0.12, 0.7),
+                ]),
+            ),
+            (
+                "9",
+                curve(&[
+                    (0.6, 0.3),
+                    (0.4, 0.05),
+                    (0.15, 0.2),
+                    (0.2, 0.45),
+                    (0.5, 0.45),
+                    (0.6, 0.2),
+                    (0.55, 0.6),
+                    (0.45, 1.0),
+                ]),
+            ),
+            (
+                "S",
+                curve(&[
+                    (0.6, 0.1),
+                    (0.35, 0.0),
+                    (0.1, 0.15),
+                    (0.2, 0.4),
+                    (0.5, 0.55),
+                    (0.6, 0.8),
+                    (0.35, 1.0),
+                    (0.05, 0.9),
+                ]),
+            ),
+            (
+                "&",
+                curve(&[
+                    (0.7, 1.0),
+                    (0.2, 0.4),
+                    (0.3, 0.05),
+                    (0.5, 0.15),
+                    (0.4, 0.4),
+                    (0.05, 0.75),
+                    (0.25, 1.0),
+                    (0.5, 0.9),
+                    (0.75, 0.55),
+                ]),
+            ),
+            (
+                "w",
+                curve(&[
+                    (0.0, 0.2),
+                    (0.15, 1.0),
+                    (0.35, 0.4),
+                    (0.55, 1.0),
+                    (0.75, 0.2),
+                ]),
+            ),
+            (
+                "m",
+                curve(&[
+                    (0.0, 1.0),
+                    (0.0, 0.3),
+                    (0.2, 0.2),
+                    (0.3, 1.0),
+                    (0.35, 0.35),
+                    (0.55, 0.2),
+                    (0.65, 1.0),
+                ]),
+            ),
+            (
+                "u",
+                curve(&[
+                    (0.0, 0.2),
+                    (0.05, 0.9),
+                    (0.3, 1.0),
+                    (0.5, 0.8),
+                    (0.55, 0.2),
+                    (0.55, 1.0),
+                ]),
+            ),
+            (
+                "z",
+                curve(&[(0.0, 0.0), (0.6, 0.0), (0.0, 1.0), (0.6, 1.0)]),
+            ),
+            (
+                "A",
+                curve(&[
+                    (0.0, 1.0),
+                    (0.3, 0.0),
+                    (0.6, 1.0),
+                    (0.45, 0.55),
+                    (0.15, 0.55),
+                ]),
+            ),
+            (
+                "R",
+                curve(&[
+                    (0.05, 1.0),
+                    (0.05, 0.0),
+                    (0.45, 0.05),
+                    (0.5, 0.3),
+                    (0.1, 0.5),
+                    (0.55, 1.0),
+                ]),
+            ),
+            (
+                "4",
+                curve(&[
+                    (0.45, 0.0),
+                    (0.0, 0.65),
+                    (0.6, 0.65),
+                    (0.45, 0.6),
+                    (0.45, 1.0),
+                ]),
+            ),
+            ("check mark", curve(&[(0.0, 0.5), (0.25, 1.0), (0.9, 0.0)])),
+            (
+                "D, flat bowl",
+                curve(&[
+                    (0.05, 0.0),
+                    (0.05, 1.0),
+                    (0.4, 0.95),
+                    (0.6, 0.5),
+                    (0.4, 0.05),
+                    (0.08, 0.03),
+                ]),
+            ),
+            (
+                "D",
+                with(
+                    vec![p(0.05, 0.0), p(0.05, 1.0)],
+                    bowl(p(0.05, 1.0), p(0.07, 0.02), 0.55),
+                ),
+            ),
+            (
+                "B",
+                with(
+                    with(
+                        vec![p(0.05, 0.0), p(0.05, 1.0)],
+                        bowl(p(0.05, 1.0), p(0.07, 0.5), 0.45),
+                    ),
+                    bowl(p(0.07, 0.5), p(0.07, 0.02), 0.38),
+                ),
+            ),
+            (
+                "P",
+                with(
+                    vec![p(0.05, 1.0), p(0.05, 0.0)],
+                    bowl(p(0.05, 0.0), p(0.06, 0.5), -0.45),
+                ),
+            ),
+            (
+                "b",
+                with(
+                    vec![p(0.05, 0.0), p(0.05, 1.0), p(0.05, 0.55)],
+                    bowl(p(0.05, 0.55), p(0.07, 0.98), -0.4),
+                ),
+            ),
+            // Cursive "eeee" / "llll" (prolate cycloid) and a signature-like scribble.
+            (
+                "eeee",
+                (0..=160)
+                    .map(|i| {
+                        let t = 4.0 * TAU * i as f32 / 160.0;
+                        p(0.25 * t - 0.35 * t.sin(), 0.5 - 0.5 * t.cos())
+                    })
+                    .collect(),
+            ),
+            (
+                "scribble",
+                (0..=160)
+                    .map(|i| {
+                        let t = i as f32 / 160.0;
+                        p(
+                            3.0 * t,
+                            0.5 + 0.35 * (11.0 * t).sin() + 0.15 * (29.0 * t).cos(),
+                        )
+                    })
+                    .collect(),
+            ),
+        ]
+    }
+
+    /// Handwriting at text size (20–30 units: 8 mm ruled paper) and at whiteboard size
+    /// (up to ~30 mm), upright and slanted, neat and shaky, densely and sparsely sampled:
+    /// none of it may snap, with auto-correct on or when the pen rests after a letter.
+    #[test]
+    fn handwriting_stays_ink() {
+        let origin = Vec2::new(300.0, 300.0);
+        let mut snapped = Vec::new();
+        for (name, letter) in handwriting() {
+            for h in [20.0f32, 30.0, 45.0, 70.0, 110.0] {
+                for slant in [0.0f32, 0.22] {
+                    for (wobble, spacing) in [(0.4f32, 2.0f32), (1.2, 5.0), (0.4, 5.0), (1.2, 2.0)]
+                    {
+                        let path: Vec<Vec2> = letter
+                            .iter()
+                            .map(|q| origin + Vec2::new((q.x - slant * q.y) * h, q.y * h))
+                            .collect();
+                        let pts = hand_path(&path, spacing, wobble * h / 60.0, h + slant + wobble);
+                        if let Some(s) = detect_shape(&pts) {
+                            snapped.push(format!("{name} at {h}: {:?}", s.kind));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(snapped.is_empty(), "{snapped:#?}");
+    }
+
+    // ----------------------------------------------------------------- draw and hold
+
+    /// Feeds samples every `dt` ms from `t` while the pen goes from `from` to `to` at
+    /// `speed` world units per ms; returns the time of the last sample.
+    fn glide(
+        d: &mut DwellDetector,
+        from: Vec2,
+        to: Vec2,
+        speed: f32,
+        mut t: f64,
+        dt: f64,
+        scale: f32,
+    ) -> f64 {
+        let steps = ((from.distance(to) / speed) as f64 / dt).ceil().max(1.0) as usize;
+        for i in 0..=steps {
+            d.push(from.lerp(to, i as f32 / steps as f32), t, scale);
+            if i < steps {
+                t += dt;
+            }
+        }
+        t
+    }
+
+    /// The pen held at `at` for `ms`, trembling by `amp`, sampled every 4 ms.
+    fn tremble(d: &mut DwellDetector, at: Vec2, amp: f32, mut t: f64, ms: f64, scale: f32) -> f64 {
+        let mut i = 0;
+        while i as f64 * 4.0 < ms {
+            t += 4.0;
+            d.push(
+                at + Vec2::new(jitter(i, amp), jitter(i + 50, amp)),
+                t,
+                scale,
+            );
+            i += 1;
+        }
+        t
+    }
+
+    #[test]
+    fn a_pen_held_still_dwells_after_240_ms_despite_tremor() {
+        let mut d = DwellDetector::new();
+        assert_eq!(d.due_ms(), None);
+        let (a, b) = (Vec2::new(100.0, 100.0), Vec2::new(300.0, 100.0));
+        // 200 px in 200 ms, then held trembling by up to ±1.5 px for 200 ms…
+        let stop = glide(&mut d, a, b, 1.0, 1_000.0, 4.0, 1.0);
+        let episode = d.episode();
+        let t = tremble(&mut d, b, 0.5, stop, 200.0, 1.0);
+        assert!(!d.is_held(t));
+        // …counts from the moment the pen stopped.
+        let due = d.due_ms().unwrap();
+        assert!(
+            (stop..=stop + 8.0).contains(&(due - DWELL_MS)),
+            "{due} vs {stop}"
+        );
+        assert_eq!(d.episode(), episode, "tremor doesn't restart the hold");
+        let t = tremble(&mut d, b, 0.5, t, 48.0, 1.0);
+        assert!(d.is_held(t));
+    }
+
+    #[test]
+    fn a_pen_that_stops_sending_samples_is_standing_still() {
+        let mut d = DwellDetector::new();
+        let last = glide(
+            &mut d,
+            Vec2::new(0.0, 0.0),
+            Vec2::new(150.0, 40.0),
+            0.8,
+            0.0,
+            8.0,
+            1.0,
+        );
+        assert_eq!(d.due_ms(), Some(last + DWELL_MS));
+        assert!(!d.is_held(last + DWELL_MS - 5.0));
+        assert!(d.is_held(last + DWELL_MS));
+        assert!(d.is_held(last + 10_000.0));
+    }
+
+    #[test]
+    fn drawing_on_slowly_is_not_holding() {
+        // 60 px/s for two seconds: slow, but moving on all the time.
+        let mut d = DwellDetector::new();
+        let (mut t, mut at) = (0.0, Vec2::new(50.0, 50.0));
+        for _ in 0..250 {
+            t += 8.0;
+            at = at + Vec2::new(0.06 * 8.0, 0.0);
+            d.push(at, t, 1.0);
+            assert!(!d.is_held(t), "held at {t}");
+        }
+        // Moving on after a hold starts a new one.
+        let episode = d.episode();
+        let t = tremble(&mut d, at, 0.5, t, 300.0, 1.0);
+        assert!(d.is_held(t));
+        glide(&mut d, at, at + Vec2::new(60.0, 0.0), 0.5, t, 8.0, 1.0);
+        assert_ne!(d.episode(), episode);
+        assert!(!d.is_held(t + 50.0));
+    }
+
+    #[test]
+    fn holding_still_is_judged_on_screen() {
+        // Creeping 0.02 world units per ms: still at 100 % zoom (20 px/s), drawing at
+        // 400 % (80 px/s).
+        for (scale, still) in [(1.0f32, true), (4.0, false)] {
+            let mut d = DwellDetector::new();
+            let mut held = false;
+            for i in 0..100 {
+                let t = i as f64 * 8.0;
+                d.push(Vec2::new(10.0 + 0.02 * t as f32, 10.0), t, scale);
+                held |= d.is_held(t);
+            }
+            assert_eq!(held, still, "at {scale}×");
         }
     }
 
